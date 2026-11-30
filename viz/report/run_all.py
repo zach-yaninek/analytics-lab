@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Draw every report figure, check its numbers, scan its text, and write the report's Figures section.
 
-Each figure supports one paragraph of the report's Results, in the same order, and that paragraph ends with
-(Figure~\\ref{LABEL}). This draws the figures into report/figures/ (PDF, SVG and PNG), runs every figure's checks
-against the committed outputs and the report's text, scans every drawn string for identifiers (pseudonym patterns
-always; IPA's real names and numbers too when IPA's files are in data/raw/), and writes report/ipa_figures.tex from
-the figures' captions.
+Each figure supports one paragraph of the report's Results, in the same order, and that paragraph cites it as
+(Figure~\\ref{LABEL}); the Repeat-contact pairings paragraph cites two (fig11_pairings, then fig14_repeat_factors).
+This draws the figures into report/figures/ (PDF, SVG, and PNG), runs every figure's checks against the committed
+outputs and the report's text, scans every drawn string for identifiers (pseudonym patterns always; IPA's real names
+and numbers too when IPA's files are in data/raw/), scans every drawn string and caption for British spellings, and
+writes report/ipa_figures.tex from the figures' captions.
 
 Run: cd /home/user/analytics-lab && python3 -I viz/report/run_all.py
 """
@@ -18,9 +19,10 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import report_style as S  # noqa: E402
 
+# The Results' citation order. fig14 came last but supports the end of the pairings paragraph, so it follows fig11
 ORDER = ['fig01_ownership', 'fig02_high_ticket', 'fig03_repeats', 'fig04_rates', 'fig05_customers',
          'fig06_persistence', 'fig07_clock', 'fig08_first_look', 'fig09_association', 'fig10_request_types',
-         'fig11_pairings', 'fig12_electronics', 'fig13_verification']
+         'fig11_pairings', 'fig14_repeat_factors', 'fig12_electronics', 'fig13_verification']
 TEX = S.ROOT / 'report' / 'ipa_figures.tex'
 PSEUDONYM = re.compile(r'\b(?:T|S|M)\d{5}\b|\bCustomer \d{3}\b')
 # British spellings the report must not use in a drawn label or a caption (American English throughout)
@@ -28,12 +30,14 @@ BRITISH = re.compile(
     r'\b(?:colou\w+|labell\w+|modell\w+|travell\w+|behaviour\w*|favour\w*|honour\w*'
     r'|centre[sd]?|metres?|litres?|fibres?|theatres?|licence|programmes?|defence|grey\w*|whilst|amongst'
     r'|analys(?:e|ed|ing)|(?:categor|organ|summar|standard|recogn|minim|maxim|priorit|util|optim|emphas|normal'
-    r'|random|final|real|special|character|visual|stabil|general|initial|apolog|annual)is(?:e|ed|es|ing|ation|ations))\b',
+    r'|random|final|real|special|character|visual|stabil|general|initial|apolog|annual)'
+    r'is(?:e|ed|es|ing|ation|ations))\b',
     re.IGNORECASE)
 
-HEADER = r"""% The report's Figures section, written by viz/report/run_all.py from each figure script's caption; edit the
-% captions in viz/report/figNN_*.py and re-run it. Each figure supports one Results paragraph, which ends with
-% (Figure~\ref{...}). Needs \usepackage{graphicx} in the preamble; the PDFs are in figures/ beside this file.
+HEADER = r"""% The report's Figures section, written by viz/report/run_all.py from each figure script's caption;
+% edit the captions in viz/report/figNN_*.py and re-run it. Each figure supports one Results paragraph, which
+% cites it as (Figure~\ref{...}), and the figures follow the paragraphs in order. Needs \usepackage{graphicx} in
+% the preamble; the PDFs are in figures/ beside this file.
 % The float settings below let up to three figures share a page; they apply from here to the end of the document.
 % Figures go here or at the top of a page ([!htp]). A page of figures alone stacks them from the top with a fixed
 % gap, so a part-filled last page keeps its figures together instead of spreading them down the page.

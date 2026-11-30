@@ -1,6 +1,7 @@
-% The report's Figures section, written by viz/report/run_all.py from each figure script's caption; edit the
-% captions in viz/report/figNN_*.py and re-run it. Each figure supports one Results paragraph, which ends with
-% (Figure~\ref{...}). Needs \usepackage{graphicx} in the preamble; the PDFs are in figures/ beside this file.
+% The report's Figures section, written by viz/report/run_all.py from each figure script's caption;
+% edit the captions in viz/report/figNN_*.py and re-run it. Each figure supports one Results paragraph, which
+% cites it as (Figure~\ref{...}), and the figures follow the paragraphs in order. Needs \usepackage{graphicx} in
+% the preamble; the PDFs are in figures/ beside this file.
 % The float settings below let up to three figures share a page; they apply from here to the end of the document.
 % Figures go here or at the top of a page ([!htp]). A page of figures alone stacks them from the top with a fixed
 % gap, so a part-filled last page keeps its figures together instead of spreading them down the page.
@@ -94,6 +95,13 @@
   \includegraphics[width=\linewidth]{figures/fig11_pairings.pdf}
   \caption[Repeat-contact pairings]{Of the 1,574 repeats, 31\% are the same Category, and 46\% of pairs of a machine's tickets a day or less apart share a Category vs.~27\% over six months apart. (a)~By class; (b)~by gap; (c)~no model or telemetry type with 100 or more eligible tickets clearly stands out; 95\% intervals.}
   \label{fig:pairings}
+\end{figure}
+
+\begin{figure}[!htp]
+  \centering\small
+  \includegraphics[width=\linewidth]{figures/fig14_repeat_factors.pdf}
+  \caption[What goes with repeat tickets]{Machines under 4 years repeat on 25.3\% of tickets vs.~21.0\% at 4 years or more, which their higher ticket counts explain. (a)~By age; (b)~by the first ticket's group; (c)~same Category vs.~the machine's mix (lines: their ratio's interval); labeled where q~$<$~0.05; 95\% intervals.}
+  \label{fig:repeat-factors}
 \end{figure}
 
 \begin{figure}[!htp]

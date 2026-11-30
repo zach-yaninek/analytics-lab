@@ -54,13 +54,14 @@ Code repository for my Analytics Lab project (Roper IPA × MIT Analytics Lab).
     `followups_pptx.js` builds the follow-up PowerPoint (slides 4.1-5.4, text in `followups_pptx.json`; no customer
     names) into the same folder; `build_followups_pptx.py` builds its real-name version, which adds the update deck's
     customer slides 6 and 7 with real names.
-  - `viz/report/`: the written report's 13 figures, one per Results paragraph, in the Clear Visuals style
-    (Computer Modern type, cobalt accent, grey context; tokens and fonts copied into `viz/report/clear_visuals/` from
-    `zacbaylis/clear-visuals`). `report_style.py` holds the style, each `figNN_*.py` draws one figure from the
-    committed outputs and checks every number it shows against the outputs and the report's text, and `run_all.py`
-    draws them all, scans their text for identifiers, and writes `report/ipa_figures.tex`. On first use,
-    `report_style.py` converts the fonts' outlines to TrueType into the gitignored
-    `viz/report/clear_visuals/fonts/truetype/`, because matplotlib embeds every PDF font as TrueType.
+  - `viz/report/`: the written report's 14 figures, in the Results' order (one per paragraph; the Repeat-contact
+    pairings paragraph has two), in the Clear Visuals style (Computer Modern type, cobalt accent, gray context;
+    tokens and fonts copied into `viz/report/clear_visuals/` from `zacbaylis/clear-visuals`). `report_style.py`
+    holds the style, each `figNN_*.py` draws one figure from the committed outputs and checks every number it shows
+    against the outputs and the report's text, and `run_all.py` draws them all, scans their text for identifiers
+    and British spellings, and writes `report/ipa_figures.tex`. On first use, `report_style.py` converts the fonts'
+    outlines to TrueType into the gitignored `viz/report/clear_visuals/fonts/truetype/`, because matplotlib embeds
+    every PDF font as TrueType.
   - `viz/figures/`: the rendered PNGs.
 - `verification/tests/`: synthetic-fixture self-test for `verify_with_db.py` and the other scripts that read raw
   files, and `test_followups_units.py` (fast unit tests for `followups.py`).
@@ -110,7 +111,7 @@ python3 -I verification/tests/test_followups_units.py  # ~20 s; unit tests for f
 python3 -I verification/flags.py --write          # local only: per-ticket text flags for association S2/S10
 python3 -I viz/run_all.py                                 # redraw the page charts and run their checks
 python3 -I viz/slides/run_all.py                          # redraw the slide charts (incl. follow-ups sl_18-sl_31)
-python3 -I viz/report/run_all.py                          # the report's 13 figures, their checks, ipa_figures.tex
+python3 -I viz/report/run_all.py                          # the report's 14 figures, their checks, ipa_figures.tex
 python3 -I viz/deliverables/build_electronics_cases.py    # local only: deliverables/IPA_Electronics_Cases.xlsx
 python3 -I viz/deliverables/build_electronics_cases.py --tables  # its aggregate tables (committed)
 export NODE_PATH="$(npm root -g)"                         # the Node packages of the four builders below
