@@ -59,7 +59,9 @@ Code repository for my Analytics Lab project (Roper IPA × MIT Analytics Lab).
     tokens and fonts copied into `viz/report/clear_visuals/` from `zacbaylis/clear-visuals`). `report_style.py`
     holds the style, each `figNN_*.py` draws one figure from the committed outputs and checks every number it shows
     against the outputs and the report's text, and `run_all.py` draws them all, scans their text for identifiers
-    and British spellings, and writes `report/ipa_figures.tex`. On first use, `report_style.py` converts the fonts'
+    and British spellings, and writes `report/ipa_figures.tex`. From the same computation, `fig14_repeat_factors.py`
+    also writes `report/ipa_handoff/`: the IPA handoff's version of its figure, with the machine-age panel the
+    report leaves out, and a `.tex` of its figure block and text. On first use, `report_style.py` converts the fonts'
     outlines to TrueType into the gitignored `viz/report/clear_visuals/fonts/truetype/`, because matplotlib embeds
     every PDF font as TrueType.
   - `viz/figures/`: the rendered PNGs.
@@ -72,7 +74,12 @@ Code repository for my Analytics Lab project (Roper IPA × MIT Analytics Lab).
   `notebooks.bib` (the Results' citations of the replication notebooks), and `IPA_sections_preview.tex`, which
   compiles them together into `IPA_sections_preview.pdf` (11 pt, letter; pdflatex, bibtex, then pdflatex twice).
   `ipa_figures.tex` is the Figures section (written by `viz/report/run_all.py`), with the figures' PDFs in
-  `figures/`; each Results paragraph ends with a reference to its figure.
+  `figures/`; each Results paragraph ends with a reference to its figure. `ipa_handoff/` holds the IPA handoff's
+  version of the repeat-factors figure (`fig:repeat-factors`), written by `viz/report/fig14_repeat_factors.py` on
+  every run: `fig14_repeat_factors_full.pdf`, `.svg`, and `.png` (three panels, with the machine-age panel the report
+  leaves out) and `fig14_repeat_factors_full.tex` (its figure block, with the report figure's label so it can replace
+  that block, and as comments the Methods and Results sentences that go with it). The script checks both against the
+  figure and text as committed in `f79e09d`.
 - `notebooks/`: the replication notebooks the report's Results cites, one per group of findings
   (`01_customer_fleet_ownership.ipynb` … `08_verification.ipynb`), with their helpers in `replicate.py`. Each
   re-runs the scripts behind its paragraphs on IPA's files, compares every re-created output with the committed one,

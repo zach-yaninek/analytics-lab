@@ -6,7 +6,9 @@ Each figure supports one paragraph of the report's Results, in the same order, a
 This draws the figures into report/figures/ (PDF, SVG, and PNG), runs every figure's checks against the committed
 outputs and the report's text, scans every drawn string for identifiers (pseudonym patterns always; IPA's real names
 and numbers too when IPA's files are in data/raw/), scans every drawn string and caption for British spellings, and
-writes report/ipa_figures.tex from the figures' captions.
+writes report/ipa_figures.tex from the figures' captions. fig14_repeat_factors also draws the IPA handoff's
+three-panel version of its figure into report/ipa_handoff/, with a .tex of its own: this scans that version's drawn
+strings with the rest, and fig14_repeat_factors scans its caption and .tex.
 
 Run: cd /home/user/analytics-lab && python3 -I viz/report/run_all.py
 """

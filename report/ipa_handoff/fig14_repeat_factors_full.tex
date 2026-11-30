@@ -1,0 +1,18 @@
+% The IPA handoff's version of the report's figure fig:repeat-factors, with the machine-age panel that the report
+% leaves out, and the text that goes with it (the comments below). Written by viz/report/fig14_repeat_factors.py on
+% every run, from the computation that draws the report's figure; edit the script and re-run it. Put
+% fig14_repeat_factors_full.pdf in figures/ beside the document, as with the report's figures. The block keeps the
+% report figure's label, so it can replace that figure's block in a handoff build.
+
+\begin{figure}[!htp]
+  \centering\small
+  \includegraphics[width=\linewidth]{figures/fig14_repeat_factors_full.pdf}
+  \caption[What goes with repeat tickets]{Machines under 4 years repeat on 25.3\% of tickets vs.~21.0\% at 4 years or more, which their higher ticket counts explain. (a)~By age; (b)~by the first ticket's group; (c)~same Category vs.~the machine's mix (lines: their ratio's interval); labeled where q~$<$~0.05; 95\% intervals.}
+  \label{fig:repeat-factors}
+\end{figure}
+
+% Methods, Repeat-contact pairings paragraph, in place of its last sentence:
+% As a descriptive step outside the plan, we compared repeat ratios by machine age and by the first ticket's request group, and compared the same-Category share of 30-day repeats with each machine's own mix of Categories [cluster bootstrap; Benjamini--Hochberg].
+%
+% Results, Repeat-contact pairings paragraph, in place of its last two sentences:
+% Machines under 4 years repeat on 25.3\% of tickets vs. 21.0\% at 4 years or more, which their higher ticket counts explain: their repeat ratios are 0.98 and 1.03 times the fleet's. The repeat ratio is 0.89 times the fleet's after Door tickets and 1.28 times after Network tickets. After SAM, Touchscreen, and Packer tickets, a repeat is the same Category 1.2 to 1.4 times as often as the machine's other tickets would give (Figure~\ref{fig:repeat-factors}).
