@@ -23,6 +23,13 @@ ORDER = ['fig01_ownership', 'fig02_high_ticket', 'fig03_repeats', 'fig04_rates',
          'fig11_pairings', 'fig12_electronics', 'fig13_verification']
 TEX = S.ROOT / 'report' / 'ipa_figures.tex'
 PSEUDONYM = re.compile(r'\b(?:T|S|M)\d{5}\b|\bCustomer \d{3}\b')
+# British spellings the report must not use in a drawn label or a caption (American English throughout)
+BRITISH = re.compile(
+    r'\b(?:colou\w+|labell\w+|modell\w+|travell\w+|behaviour\w*|favour\w*|honour\w*'
+    r'|centre[sd]?|metres?|litres?|fibres?|theatres?|licence|programmes?|defence|grey\w*|whilst|amongst'
+    r'|analys(?:e|ed|ing)|(?:categor|organ|summar|standard|recogn|minim|maxim|priorit|util|optim|emphas|normal'
+    r'|random|final|real|special|character|visual|stabil|general|initial|apolog|annual)is(?:e|ed|es|ing|ation|ations))\b',
+    re.IGNORECASE)
 
 HEADER = r"""% The report's Figures section, written by viz/report/run_all.py from each figure script's caption; edit the
 % captions in viz/report/figNN_*.py and re-run it. Each figure supports one Results paragraph, which ends with
@@ -76,6 +83,13 @@ def privacy_scan():
     S.check('privacy: no real name or identifier drawn on any figure', 0, hits)
 
 
+def spelling_scan(entries):
+    """American spelling in every drawn label and every caption (a British form fails the check)."""
+    texts = [t for v in S.TEXTS.values() for t in v] + [e['caption'] for e in entries]
+    hits = sorted({m.group(0) for t in texts for m in BRITISH.finditer(t)})
+    S.check('spelling: no British spelling drawn on any figure or in any caption', '[]', str(hits))
+
+
 def main():
     entries = []
     for name in ORDER:
@@ -90,6 +104,7 @@ def main():
         entries.append({'name': name, 'short': mod.SHORT, 'caption': caption.replace('vs. ', 'vs.~'),
                         'label': mod.LABEL})
     privacy_scan()
+    spelling_scan(entries)
     TEX.write_text(HEADER + ''.join(ENTRY % e for e in entries) + '\n\\clearpage\n')
     print(f'  wrote {TEX.relative_to(S.ROOT)} ({len(entries)} figures)')
     return 1 if S.summary() else 0
