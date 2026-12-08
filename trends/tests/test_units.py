@@ -341,8 +341,9 @@ def test_notebook_asks_for_restart_and_run_all():
 
 
 def test_no_quarter_literals_in_code():
-    """Nothing outside cadence.py and the parameter definitions is written for quarters or a fixed year."""
-    allowed = {'cadence.py', 'config.py'}
+    """Nothing outside cadence.py, the parameter definitions and the notebook's text (which names 'quarterly' as a
+    value of RERUN_FREQUENCY, like the parameter comments) is written for quarters or a fixed year."""
+    allowed = {'cadence.py', 'config.py', 'notebook_text.py'}
     pat = re.compile(r"\bQ[1-4]\b|'quarter|\"quarter|\b3M\b|\b20[12]\d\b")
     bad = []
     for p in (TRENDS / 'ipa_trends').rglob('*.py'):
@@ -975,6 +976,30 @@ def _workbook(path, header, rows, sheet='ipa_repair cases', title_rows=()):
     wb.save(path)
 
 
+def test_unmapped_combinations_count_only_unmapped_tickets():
+    """With nothing unmapped (IPA's reference export), no combination and no ticket is counted: assigning columns from
+    the whole table to the empty selection used to restore the whole table's index and count every ticket (R7)."""
+    t = pd.DataFrame({'trouble_code': ['Door', 'Door', None, 'Network'], 'category': ['Latch', None, 'X', 'Y'],
+                      'unmapped': [False] * 4}, index=[10, 11, 12, 13])
+    none = INP.unmapped_combinations(t)
+    assert none.empty and list(none.columns) == ['trouble_code', 'category', 'tickets']
+    t['unmapped'] = [False, True, True, True]
+    some = INP.unmapped_combinations(t)
+    from ipa_trends.definitions import followups_copy as FU
+    assert some.tickets.sum() == 3 and len(some) == 3 and ('Door', FU.BLANK) in set(zip(some.trouble_code,
+                                                                                        some.category))
+
+
+def test_case_months_include_months_without_rows():
+    """The completeness check (W03) sees every month of the covered window, a month with no case rows included."""
+    from ipa_trends import engine
+    ts = pd.Series(pd.to_datetime(['2026-01-05', '2026-01-20', '2026-03-02', '2026-03-30', '2026-04-10']))
+    m = engine.case_months(ts, pd.Timestamp('2026-01-01'), pd.Timestamp('2026-04-11'))
+    assert [str(p) for p in m.index] == ['2026-01', '2026-02', '2026-03', '2026-04'] and m['2026-02'] == 0
+    aware = ts.dt.tz_localize('America/New_York')
+    assert engine.case_months(aware, aware.min().normalize(), aware.max().normalize() + pd.Timedelta(days=1)).equals(m)
+
+
 def test_reader_tolerances():
     d = Path(tempfile.mkdtemp())
     header = INP.CASE_REQUIRED
@@ -1221,19 +1246,19 @@ def test_latest_swap_survives_a_lock():
     PUB.RETRY_WAITS = ()
     lock, full, eio = PermissionError(13, 'in use'), OSError(28, 'No space left on device'), OSError(5, 'I/O error')
     locks = [('moving latest/ aside', lambda src, dst: Path(src) == latest, 'latest/ was not updated', lock),
-             ('moving latest.new/ in', lambda src, dst: Path(src).name == 'latest.new', 'latest/ was not updated',
-              lock),
+             ('moving latest.new/ in', lambda src, dst: Path(src).name.startswith('latest.new'),
+              'latest/ was not updated', lock),
              ('a file in runs/', lambda src, dst: Path(dst) == out / 'runs' / 'run3' / 'rates.csv',
               'latest/ was not updated', lock),
              # any other failure to write OUTPUT_DIR is E30 as well, with the system's reason
              ('a full disk in runs/', lambda src, dst: Path(dst) == out / 'runs' / 'run3' / 'rates.csv',
               'No space left on device. latest/ was not updated', full),
-             ('a full disk in latest.new/', lambda src, dst: Path(dst).parent.name == 'latest.new',
+             ('a full disk in latest.new/', lambda src, dst: Path(dst).parent.name.startswith('latest.new'),
               'No space left on device. latest/ was not updated', full),
-             ('an I/O error moving latest.new/ in', lambda src, dst: Path(src).name == 'latest.new',
+             ('an I/O error moving latest.new/ in', lambda src, dst: Path(src).name.startswith('latest.new'),
               'I/O error. latest/ was not updated', eio),
-             ('putting latest/ back as well', lambda src, dst: Path(src).name in ('latest.new', 'latest.old'),
-              'latest/ is missing: the previous run is in latest.old/', lock),
+             ('putting latest/ back as well', lambda src, dst: Path(src).name.startswith(('latest.new', 'latest.old')),
+              'latest/ is missing: the previous run is in latest.old-', lock),
              ('the manifest, copied into latest/ last', lambda src, dst: Path(dst) == latest / 'manifest.json',
               'latest/ holds this run without its manifest', lock)]
     try:
@@ -1253,9 +1278,9 @@ def test_latest_swap_survives_a_lock():
                 os.replace = real
             assert not list(out.rglob('*.partial')), what
             if 'back' in what:
-                assert state(out / 'latest.old') == first and not latest.exists()
+                assert [state(o) for o in out.glob('latest.old*')] == [first] and not latest.exists()
             elif 'manifest' in what:                                    # no manifest: --only-if-new runs again
-                assert state() == {'rates.csv': '2', 'charts/b.png': '2'} and not (out / 'latest.old').exists()
+                assert state() == {'rates.csv': '2', 'charts/b.png': '2'} and not list(out.glob('latest.old*'))
             else:
                 assert state() == first and sorted(p.name for p in out.iterdir()) == ['latest', 'runs'], what
         assert state(out / 'runs' / 'run2') == state(two)                # the run folder itself was published
@@ -1274,9 +1299,113 @@ def test_latest_swap_survives_a_lock():
     assert state() == {'rates.csv': '2', 'charts/b.png': '2', 'manifest.json': '2'}
     assert sorted(p.name for p in out.iterdir()) == ['latest', 'runs']
     # latest/ is swapped as a folder, and its manifest.json arrives last, as a new file (a flow watches it)
-    assert calls.index(('latest', 'latest.old')) < calls.index(('latest.new', 'latest')) < len(calls) - 1
+    aside = next(i for i, c in enumerate(calls) if c[0] == 'latest' and c[1].startswith('latest.old-'))
+    moved_in = next(i for i, c in enumerate(calls) if c[0].startswith('latest.new-') and c[1] == 'latest')
+    assert aside < moved_in < len(calls) - 1
     assert calls[-1] == ('manifest.json.partial', 'latest/manifest.json')
-    assert not [c for c in calls if c[1] == 'latest.new/manifest.json']
+    assert not [c for c in calls if c[1].startswith('latest.new') and c[1].endswith('/manifest.json')]
+
+
+def test_rerun_key_holds_dates_and_taxonomy():
+    """--only-if-new must rerun when the numbers can change without new file bytes: an equipment list renamed to
+    correct its snapshot date, REQUEST_TYPES_LOCAL edited in place, or (without EXTRACTED_AT and a workbook 'created'
+    stamp) an export whose modified time gives a new export date."""
+    import os
+    from ipa_trends import publish as PUB
+    d = Path(tempfile.mkdtemp())
+
+    def workbook(path, created):
+        wb = openpyxl.Workbook()
+        wb.active['A1'] = 'x'
+        wb.save(path)
+        if created is None:                      # openpyxl always writes a created stamp: take it out
+            import zipfile
+            with zipfile.ZipFile(path) as z:
+                items = {n: z.read(n) for n in z.namelist()}
+            core = items['docProps/core.xml'].decode()
+            items['docProps/core.xml'] = re.sub(r'<dcterms:created[^>]*>[^<]*</dcterms:created>', '', core).encode()
+            with zipfile.ZipFile(path, 'w') as z:
+                for n, b in items.items():
+                    z.writestr(n, b)
+        return path
+    case, eq = workbook(d / 'case.xlsx', None), workbook(d / 'eq.xlsx', True)
+    local = d / 'local.csv'
+    local.write_text('trouble_code,category,group\nNetwork,Connectivity,Network\n', encoding='utf-8')
+    P = CFG.resolve({'REQUEST_TYPES_LOCAL': str(local)})
+
+    def key(snaps):
+        return PUB.input_key(P.public(), INP.key_inputs(P, case, snaps))
+    first = key([(pd.Timestamp('2026-10-19'), eq)])
+    assert key([(pd.Timestamp('2026-10-19'), eq)]) == first                       # same inputs, same key
+    assert key([(pd.Timestamp('2026-10-20'), eq)]) != first                       # a corrected snapshot date
+    local.write_text('trouble_code,category,group\nNetwork,Connectivity,Software\n', encoding='utf-8')
+    second = key([(pd.Timestamp('2026-10-19'), eq)])
+    assert second != first                                                         # the local taxonomy, in place
+    os.utime(case, (case.stat().st_atime, case.stat().st_mtime - 3 * 86400))
+    assert INP.workbook_created(case) is None and key([(pd.Timestamp('2026-10-19'), eq)]) != second
+    assert INP.workbook_created(eq) is not None and INP.export_mtime_date(P, INP.workbook_created(eq), eq) == ''
+
+
+def test_publication_is_serialized_per_output_dir():
+    """Runs publishing into one OUTPUT_DIR at the same time take turns (OUTPUT_DIR/.publish.lock): latest/ ends as one
+    whole run, never a manifest without its tables, and no staging folder or lock is left. A held lock makes a run
+    wait, then stop with E30 without writing anything; a stale lock (left by a run that stopped) is removed."""
+    import os
+    import threading
+    import time
+    from ipa_trends import publish as PUB
+    from ipa_trends.errors import OutputError
+    d = Path(tempfile.mkdtemp())
+
+    def staged(name):
+        for rel in [f't{i}.csv' for i in range(30)] + ['manifest.json']:
+            (d / name / rel).parent.mkdir(parents=True, exist_ok=True)
+            (d / name / rel).write_text(name)
+        return d / name
+    stages, out = [staged(f's{k}') for k in range(4)], d / 'out'
+    real_copy, errors = PUB._atomic_copy, []
+
+    def slow_copy(src, dst, *a, **k):                    # widen the window two unserialized runs would collide in
+        time.sleep(0.002)
+        return real_copy(src, dst, *a, **k)
+
+    def publish(stage, k):
+        try:
+            PUB.place_run(stage, out, f'run{k}')
+        except Exception as e:                           # noqa: BLE001 - collected and asserted below
+            errors.append(e)
+    PUB._atomic_copy = slow_copy
+    try:
+        threads = [threading.Thread(target=publish, args=(st, k)) for k, st in enumerate(stages)]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join()
+    finally:
+        PUB._atomic_copy = real_copy
+    assert not errors, errors
+    latest = {p.relative_to(out / 'latest').as_posix(): p.read_text() for p in (out / 'latest').rglob('*')
+              if p.is_file()}
+    assert len(latest) == 31 and len(set(latest.values())) == 1, latest      # one whole run, manifest included
+    assert sorted(p.name for p in out.iterdir()) == ['latest', 'runs']
+    lock, saved = out / PUB.LOCK_NAME, (PUB.LOCK_WAIT_SECONDS, PUB.LOCK_POLL_SECONDS)
+    lock.write_text('12345 held by another run')
+    PUB.LOCK_WAIT_SECONDS, PUB.LOCK_POLL_SECONDS = 0.3, 0.05
+    try:
+        try:
+            PUB.place_run(stages[0], out, 'held')
+        except OutputError as e:
+            assert e.code == 'E30' and e.exit_code == 2 and 'another run is still publishing' in e.message
+        else:
+            raise AssertionError('no E30 while another run holds the lock')
+        assert not (out / 'runs' / 'held').exists() and lock.exists()
+        stale = time.time() - PUB.LOCK_STALE_SECONDS - 60
+        os.utime(lock, (stale, stale))
+        PUB.place_run(stages[0], out, 'after')
+        assert not lock.exists() and (out / 'runs' / 'after' / 'manifest.json').read_text() == 's0'
+    finally:
+        PUB.LOCK_WAIT_SECONDS, PUB.LOCK_POLL_SECONDS = saved
+        lock.unlink(missing_ok=True)
 
 
 def test_notebook_error_codes():
@@ -1576,6 +1705,47 @@ def test_notebook_scan_uses_the_publish_vocabulary():
         assert engine.scan_notebook(P, notebook(2, '- Model Testville012: 3 machines')) == 1
         assert engine.scan_notebook(P, notebook(3, '- LVD-Remote-2.0: higher')) == 1
         assert engine.scan_notebook(CFG.resolve({'PRIVACY_ALLOW': ['Remote']}), notebook(3, '- LVD-Remote-2.0')) == 0
+    finally:
+        engine.real_strings = saved
+
+
+def test_notebook_scan_reads_every_retained_cell():
+    """The executed-notebook scan reads what the filed copy keeps, not only outputs: a name typed into a Markdown
+    or code cell, an error traceback, or metadata is found. The notebook's own wording is package text, so a
+    one-word real string that equals one of its words (a city named Kernel, say) is not a hit."""
+    import nbformat
+    from ipa_trends import engine
+    real = PRIV.real_sets({'Fake Community Clinic 012'}, set(), set(),
+                          {'text': {'Kernel', 'Restart', 'Dashboard', 'Testville012'}, 'digit': set()})
+    d = Path(tempfile.mkdtemp())
+    committed = nbformat.read(str(TRENDS / 'ticket_trends.ipynb'), as_version=4)
+
+    def scan(edit):
+        nb = nbformat.read(str(TRENDS / 'ticket_trends.ipynb'), as_version=4)
+        edit(nb)
+        path = d / f'nb{len(list(d.iterdir()))}.ipynb'
+        nbformat.write(nb, str(path))
+        return engine.scan_notebook(P, path)
+    saved = engine.real_strings
+    engine.real_strings = lambda P: real
+    try:
+        P = CFG.resolve()
+        assert scan(lambda nb: None) == 0                                     # its own wording only
+        assert len(committed.cells) == 4
+        assert scan(lambda nb: nb.cells.append(nbformat.v4.new_markdown_cell(
+            'Notes: Fake Community Clinic 012 called twice'))) == 1
+        assert scan(lambda nb: nb.cells.append(nbformat.v4.new_code_cell("site = 'Testville012'"))) == 1
+
+        def traceback(nb):
+            cell = nbformat.v4.new_code_cell('x')
+            cell.outputs = [nbformat.v4.new_output('error', ename='ValueError', evalue='bad',
+                                                   traceback=['\x1b[0;31mValueError\x1b[0m: Fake Community Clinic 012'])]
+            nb.cells.append(cell)
+        assert scan(traceback) == 1
+
+        def metadata(nb):
+            nb.metadata['papermill'] = {'default_parameters': {'REPORT_TITLE': 'Fake Community Clinic 012'}}
+        assert scan(metadata) == 1
     finally:
         engine.real_strings = saved
 

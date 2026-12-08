@@ -305,6 +305,7 @@ VARIANTS = {
     'closed_only': "rows with Status 'Dispatch' dropped",
     'quarter_end_filter': "only tickets opened up to 2026-09-30, export dated 2026-10-15",
     'baseline_spike': "Computer Board x3 during October 2025 only",
+    'missing_month': "every row opened in November 2025 dropped (an export with a whole month missing)",
     'removed_2x': "removed machines at 2x the listed rate",
     'blank_install': "20% of listed machines with a blank Install Date",
     'blank_list_fields': "a few listed machines with blank Account Name / Model / Product Family, 2 blank serials",
@@ -881,6 +882,10 @@ def build(out, seed=7, null=False, variant=None, snapshots=1, scale=1.0, split_f
     if variant == 'closed_only':
         info['dropped_open_rows'] = int(C['open'].sum())
         C = _select(C, ~C['open'])
+    if variant == 'missing_month':
+        gone = (C['opened'] >= np.datetime64('2025-11-01T00:00', 'm')) & (C['opened'] < np.datetime64('2025-12-01T00:00', 'm'))
+        info['dropped_rows'] = int(gone.sum())
+        C = _select(C, ~gone)
     if variant == 'quarter_end_filter':
         keep = C['opened'] < np.datetime64(QUARTER_END[0], 'm')
         info['dropped_rows'] = int((~keep).sum())

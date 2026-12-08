@@ -59,6 +59,21 @@ These method rules changed (`METHOD.md` gives each in full):
   executed-notebook scan uses the same words, and the notebook `--engine notebook` files (in `runs/` or beside a
   failure record) leaves out the injected parameter values.
 
+Fixes from the reconciliation on the original files and its review:
+- **Unmapped tickets (R7):** with nothing unmapped, as in IPA's reference export, every unplanned ticket was counted
+  as unmapped (W04 fired and reconciliation item R7 failed, 1,611 of 1,612). The count now comes from the unmapped
+  rows only.
+- **Missing months (W03):** a month with no case rows inside the export's window now counts as incomplete; before,
+  only months with some rows were checked, so a missing month could be published as final with no tickets.
+- **One publication at a time:** runs publishing into one `OUTPUT_DIR` take turns (`.publish.lock`), and the folders
+  used while `latest/` is replaced have names of their own (`latest.new-<id>/`, `latest.old-<id>/`).
+- **Rerun key:** `--only-if-new` also reruns when an equipment list's snapshot date, the contents of
+  `REQUEST_TYPES_LOCAL`, or (without a workbook 'created' stamp) the export file's date changes.
+- **Export date:** the workbook's 'created' stamp is read from the file itself; openpyxl reported the current time
+  for a workbook without one, so the run's own date became the export date instead of the file's date.
+- **Executed notebook:** its scan reads every cell, output and metadata value the filed copy keeps, and the copy
+  drops papermill's metadata (which repeats the parameter values).
+
 Other changes:
 - **Failure handling:** a run that stops leaves `OUTPUT_DIR/failed/<stamp>/error.txt` (code, stage, exit code),
   except inside a git repository that does not ignore `OUTPUT_DIR`; exit codes follow the error class (1 C01/P01,

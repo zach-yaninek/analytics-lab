@@ -342,7 +342,8 @@ before the correction): monthly cells need larger changes than quarterly ones.
 Warnings are written to `manifest.json` and shown in the report. **Blocking** warnings set
 `distribution_ready = false`, because the numbers may be wrong:
 
-- W03: a month with under 20% of the usual case rows;
+- W03: a month inside the export's window with under 20% of the usual case rows, or none (every month of the
+  window counts, months without rows included);
 - W09: 10 or more tickets with an unknown record type;
 - W26: none of the tickets opened in the 14 days before the export date is still open (an export filtered to closed
   cases). Every case row counts, whatever `DATA_END` says, and with fewer than 30 such tickets nothing is judged.
@@ -429,4 +430,7 @@ families, Categories outside the reference) never exempt anything, so a city typ
 publication. For a genuine collision (a Location 'Remote' and the model LVD-Remote-2.0), the word can be listed in
 `PRIVACY_ALLOW`. An account name or an identifier (a serial or case number, letters included) counts even when it
 is listed, and an entry without letters (a zip code, a numeric serial) is refused (E22). The executed notebook that
-`--engine notebook` files leaves out the injected parameter values, which the scan (it reads outputs) would not see.
+`--engine notebook` files leaves out the parameter values (both parameter cells and papermill's metadata), and its
+scan reads everything the copy keeps: every cell's source, every output (tracebacks included) and the metadata other
+than the kernel's description. The notebook's own wording lives in the package (`notebook_text.py`), so it is
+trusted like every other string the package writes.

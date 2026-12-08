@@ -168,6 +168,58 @@ def _open_workbook(path):
                          'open it in Excel and save it again as .xlsx')
 
 
+_CREATED_RE = re.compile(rb'<(?:[\w.-]+:)?created\b[^>]*>([^<]+)</(?:[\w.-]+:)?created>')
+
+
+def workbook_created(path):
+    """The workbook's own 'created' stamp (docProps/core.xml) as a naive UTC datetime, or None when it has none. Read
+    from the file itself: openpyxl reports the current time for a workbook without the stamp, which would make the
+    run's own date the export date."""
+    try:
+        with zipfile.ZipFile(path) as z:
+            core = z.read('docProps/core.xml')
+    except (KeyError, OSError, zipfile.BadZipFile):
+        return None
+    m = _CREATED_RE.search(core)
+    if not m:
+        return None
+    try:
+        ts = pd.Timestamp(m.group(1).decode('utf-8', 'replace').strip())
+    except (ValueError, TypeError):
+        return None
+    if ts.tzinfo is not None:
+        ts = ts.tz_convert('UTC').tz_localize(None)
+    return ts.to_pydatetime()
+
+
+def local_reference_sha(params):
+    """sha256 of the REQUEST_TYPES_LOCAL file ('' without one): its contents decide request groups, so the rerun
+    key holds them (editing the file in place changes no path)."""
+    if not params.REQUEST_TYPES_LOCAL:
+        return ''
+    path = params.path(params.REQUEST_TYPES_LOCAL)
+    return file_sha256(path) if path.exists() else ''
+
+
+def export_mtime_date(params, created, path):
+    """The export date when only the file's modified time gives it (no EXTRACTED_AT, no workbook 'created' stamp),
+    else '': the bytes do not hold that date, so the rerun key must (it decides which periods are final)."""
+    if params.EXTRACTED_AT is not None or created:
+        return ''
+    return f'{dt.datetime.fromtimestamp(Path(path).stat().st_mtime):%Y-%m-%d}'
+
+
+def key_inputs(params, case, snaps):
+    """What the rerun key holds about the inputs, from the files alone (no sheet is read): the files' bytes, each
+    equipment list's resolved snapshot date (from its name or EQUIPMENT_LIST_DATES), the REQUEST_TYPES_LOCAL
+    contents and the export date when only the file's modified time gives it. The engine publishes the same
+    fields, so --only-if-new can compare keys before running."""
+    return {'case_export': {'sha256': file_sha256(case)},
+            'equipment_lists': [{'sha256': file_sha256(p), 'snapshot_date': f'{d:%Y-%m-%d}'} for d, p in snaps],
+            'request_types_local_sha256': local_reference_sha(params),
+            'export_date_from_mtime': export_mtime_date(params, workbook_created(case), case)}
+
+
 def read_sheet(path, sheet, required, optional, known, aliases, warn, kind, extra=()):
     """Rows of one sheet as an object frame (None for blanks) with the canonical column names that were found.
 
@@ -175,7 +227,7 @@ def read_sheet(path, sheet, required, optional, known, aliases, warn, kind, extr
     path = Path(path)
     wb = _open_workbook(path)
     try:
-        created = getattr(wb.properties, 'created', None)
+        created = workbook_created(path)          # not wb.properties.created: openpyxl fills in 'now'
         if sheet in wb.sheetnames:
             ws = wb[sheet]
             used = sheet
@@ -384,6 +436,20 @@ def load_reference(params):
     return ref
 
 
+def unmapped_combinations(unp):
+    """Trouble Code x Category combinations of the unplanned tickets that are missing from the reference, with their
+    ticket counts (most tickets first). Both columns come from the unmapped rows themselves: assigning columns from
+    the whole table to an empty selection would take the whole table's index and count every ticket."""
+    um = unp[unp.unmapped]
+    keys = pd.DataFrame({'trouble_code': um.trouble_code.fillna(FU.BLANK).astype(str),
+                         'category': um.category.fillna(FU.BLANK).astype(str)}, index=um.index)
+    counts = keys.groupby(['trouble_code', 'category']).size()
+    out = counts.rename('tickets').reset_index() if len(counts) else \
+        pd.DataFrame({'trouble_code': pd.Series(dtype=object), 'category': pd.Series(dtype=object),
+                      'tickets': pd.Series(dtype='int64')})
+    return out.sort_values(['tickets', 'trouble_code'], ascending=[False, True]).reset_index(drop=True)
+
+
 def build_tickets(frame, meta, params, warn):
     """All case rows with Zac's service_group, the unplanned flag, monitoring, request types and open status.
 
@@ -488,11 +554,7 @@ def build_tickets(frame, meta, params, warn):
         sep = t.unmapped & ~t.trouble_code.isin(list(FU.BY_TROUBLE_CODE))
         t.loc[sep, 'cgroup'] = UNMAPPED
         t.loc[sep & ~t.monitoring, 'group'] = UNMAPPED
-    unp = t[t.unplanned]
-    combos = (unp[unp.unmapped].assign(tc=unp.trouble_code.fillna(FU.BLANK), ca=unp.category.fillna(FU.BLANK))
-              .groupby(['tc', 'ca']).size().rename('tickets').reset_index()
-              .rename(columns={'tc': 'trouble_code', 'ca': 'category'}).sort_values(['tickets', 'trouble_code'],
-                                                                                    ascending=[False, True]))
+    combos = unmapped_combinations(t[t.unplanned])
     if len(combos):
         warn.add('W04', f'{int(combos.tickets.sum())} unplanned ticket(s) in {len(combos)} Trouble Code x Category '
                         'combination(s) are not in the request-type reference (see unmapped.csv); groups they '

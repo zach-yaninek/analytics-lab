@@ -63,9 +63,7 @@ def _already_published(P):
         old = json.loads(latest.read_text(encoding='utf-8'))
         warn = INP.Warnings()
         case, snaps = INP.find_inputs(P, warn)
-        inputs = {'case_export': {'sha256': INP.file_sha256(case)},
-                  'equipment_lists': [{'sha256': INP.file_sha256(p)} for _, p in snaps]}
-        return old.get('input_key') == input_key(P.public(), inputs)
+        return old.get('input_key') == input_key(P.public(), INP.key_inputs(P, case, snaps))
     except (OSError, ValueError, TrendsError):
         return False
 
@@ -226,7 +224,8 @@ def _notebook_error(failure, reported, executed=True):
 
 def _redact_parameters(path, published=True):
     """Leave the parameter values out of an executed notebook before it is scanned or filed: the injected cell, the
-    notebook's own parameters cell (values may have been typed into it) and papermill's metadata. They can hold
+    notebook's own parameters cell (values may have been typed into it) and papermill's metadata (which repeats both,
+    with the input and output paths). They can hold
     absolute paths (with a user name) or whatever was typed into a text parameter, and the privacy scan reads only
     cell outputs. A published run's manifest.json lists the parameters it used; a failure record keeps none."""
     import nbformat
@@ -241,9 +240,7 @@ def _redact_parameters(path, published=True):
         if 'injected-parameters' in tags or 'parameters' in tags:
             what = 'injected by ipa-trends run --engine notebook' if 'injected-parameters' in tags else 'cell'
             cell.source = f'# Parameters {what}: their values are left out of this copy.\n{where}'
-    pm = nb.metadata.get('papermill')
-    if isinstance(pm, dict):
-        pm.update({'parameters': {}, 'input_path': None, 'output_path': None})
+    nb.metadata.pop('papermill', None)          # its parameters, default_parameters (the cell's values) and paths
     nbformat.write(nb, str(path))
 
 

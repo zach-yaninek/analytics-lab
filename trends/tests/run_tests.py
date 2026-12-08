@@ -404,10 +404,11 @@ def variants(base_runs, quick):
              ('central_clock', {'CASE_CLOCK_TZ': 'America/Chicago'}, None, None),
              ('closed_only', {}, None, 'W26'), ('quarter_end_filter', {}, None, None),
              ('baseline_spike', {'RERUN_FREQUENCY': 'monthly'}, None, None), ('removed_2x', {}, None, None),
-             ('blank_install', {}, None, 'W08'), ('blank_list_fields', {}, None, 'W22')]
+             ('blank_install', {}, None, 'W08'), ('blank_list_fields', {}, None, 'W22'),
+             ('missing_month', {}, None, 'W03')]
     if quick:
         cases = [c for c in cases if c[0] in ('title_rows', 'header_alias', 'mixed_dates', 'category_split',
-                                              'quarter_end_filter')]
+                                              'quarter_end_filter', 'missing_month')]
     for variant, kw, want_code, want_warning in cases:
         fx, _ = fixture(f'v_{variant}', variant=variant, scale=0.6)
         r, code = code_of(lambda: run(params(fx, **kw)))
@@ -421,6 +422,10 @@ def variants(base_runs, quick):
         if want_warning:
             ok(f'{label}: warns {want_warning}', want_warning in codes, str(sorted(codes)))
         c = r.tables['changes']
+        if variant == 'missing_month':
+            w03 = [w for w in r.warnings if w['code'] == 'W03']
+            ok('missing_month: the month with no rows is named, and the run is not marked ready to distribute',
+               len(w03) == 1 and '2025-11' in w03[0]['message'] and bool(w03[0].get('blocking')), str(w03))
         if variant == 'category_split':
             door = c[(c.stratum_dim == 'fleet') & (c.issue_group == 'Door') & (c.issue_level != 'all')]
             ok('category_split: Door is not flagged (taxonomy change)', not door.status.isin(['higher', 'lower']).any()
@@ -445,6 +450,7 @@ def variants(base_runs, quick):
         if variant == 'closed_only':
             ok('closed_only: not marked ready to distribute', any(w.get('blocking') for w in r.warnings))
     split_category(quick)
+    all_mapped()
     if base is not None:
         c = base.tables['changes']
         ok('unchanged fixture: no Category is taken to have appeared or disappeared',
@@ -519,6 +525,19 @@ def label_baseline(r):
        set(pub[pub.baseline_set == 'labels'].baseline_labels) == {'2024 Q2; 2024 Q3; 2024 Q4'}
        and set(pub[pub.baseline_set == 'all'].baseline_labels) == {'2024 Q1; 2024 Q2; 2024 Q3; 2024 Q4'},
        str(sorted(set(pub.baseline_labels))))
+
+
+def all_mapped():
+    """IPA's reference export has no unmapped combination. With the fixture's one (Network / Connectivity, 5 tickets)
+    added through REQUEST_TYPES_LOCAL, nothing is unmapped: 0 unmapped tickets (the R7 reconciliation value), an
+    empty unmapped table and no W04."""
+    local = TMP / 'request_types_all_mapped.csv'
+    local.write_text('trouble_code,category,group\nNetwork,Connectivity,Network\n', encoding='utf-8')
+    r = run(params(fixture('base')[0], REQUEST_TYPES_LOCAL=str(local)))
+    codes, n = {w['code'] for w in r.warnings}, r.facts['tickets']['unmapped_tickets']
+    ok('nothing unmapped: 0 unmapped tickets (R7), an empty unmapped table and no W04',
+       n == 0 and r.tables['unmapped'].empty and 'W04' not in codes,
+       f"{n} unmapped tickets, {len(r.tables['unmapped'])} unmapped rows, warnings {sorted(codes)}")
 
 
 def split_category(quick):

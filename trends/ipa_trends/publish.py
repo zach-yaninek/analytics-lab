@@ -3,18 +3,21 @@
 Everything is first written to a private temporary folder outside OUTPUT_DIR (a OneDrive- or SharePoint-synced
 OUTPUT_DIR would otherwise upload files before they are scanned). Only when the privacy scan passes are the files
 copied, in a fixed order with os.replace and retries (Excel and OneDrive lock files), into OUTPUT_DIR/runs/<run_id>/
-with manifest.json last. Then OUTPUT_DIR/latest/ is replaced as a whole: the run is copied to latest.new/ beside it
-and the folders are swapped by renaming, so a locked file leaves latest/ as it was (E30) and latest/ never mixes two
-runs; its manifest.json is copied in last. A back-run (LATEST_PERIOD) leaves latest/ alone. A failed run writes only
+with manifest.json last. Then OUTPUT_DIR/latest/ is replaced as a whole: the run is copied to latest.new-<id>/
+beside it and the folders are swapped by renaming, so a locked file leaves latest/ as it was (E30) and latest/ never
+mixes two runs; its manifest.json is copied in last. One run at a time copies into an OUTPUT_DIR (OUTPUT_DIR/
+.publish.lock). A back-run (LATEST_PERIOD) leaves latest/ alone. A failed run writes only
 failed/<stamp>/error.txt (code, stage and exit code; see record_failure). Rerunning the same inputs with the same
 parameters reproduces the same run_id and files.
 """
+import contextlib
 import datetime as dt
 import hashlib
 import json
 import os
 import platform
 import re
+import secrets
 import shutil
 import tempfile
 import time
@@ -130,13 +133,19 @@ LOCATION_PARAMS = ('CASE_EXPORTS', 'EQUIPMENT_LISTS', 'OUTPUT_DIR', 'BASE_DIR')
 
 
 def input_key(params_public, inputs):
-    """Hash of the parameters and the input files' bytes: --only-if-new skips a run whose key has been published.
-    Where files are read from or written to does not change the key; the files' contents do."""
+    """Hash of everything that decides a run's numbers: --only-if-new skips a run whose key has been published.
+    That is the parameters (not where files are read from or written to), the input files' bytes, each equipment
+    list's resolved snapshot date (renaming a list to correct its date changes exposure, not its bytes), the
+    REQUEST_TYPES_LOCAL contents (edited in place, its path stays the same) and the export date when only the file's
+    modified time gives it. inputs.key_inputs() builds the same fields from the files alone."""
     analysis = {k: v for k, v in params_public.items() if k not in LOCATION_PARAMS}
     h = hashlib.sha256(json.dumps(analysis, sort_keys=True, default=str).encode())
     h.update(inputs['case_export']['sha256'].encode())
     for e in inputs['equipment_lists']:
         h.update(e['sha256'].encode())
+        h.update(str(e.get('snapshot_date', '')).encode())
+    h.update(str(inputs.get('request_types_local_sha256', '')).encode())
+    h.update(str(inputs.get('export_date_from_mtime', '')).encode())
     h.update(__version__.encode())
     return h.hexdigest()[:16]
 
@@ -153,6 +162,10 @@ def _write_csv(df, path):
 RETRY_WAITS = (0.25, 0.5, 1, 2, 4)     # seconds between tries while Excel or OneDrive holds a file or folder
 LOCKED = 'it is probably open in Excel, locked by OneDrive or read-only'
 LOCKED_IN = 'a file in it is probably open in Excel, locked by OneDrive or read-only'
+LOCK_NAME = '.publish.lock'          # one publication at a time per OUTPUT_DIR
+LOCK_WAIT_SECONDS = 600              # how long a run waits for another run's publication to finish
+LOCK_STALE_SECONDS = 3600            # a lock this old was left by a run that stopped: it is removed
+LOCK_POLL_SECONDS = 0.5
 
 
 def _why(e, locked=LOCKED):
@@ -297,10 +310,54 @@ def place_run(stage, output_dir, run_id, latest=True):
     output_dir = Path(output_dir)
     _guard_git(output_dir)
     run_dir = output_dir / 'runs' / run_id
-    _place(stage, run_dir, f'runs/{run_id}')
-    if latest:
-        _swap_in(stage, output_dir / 'latest', run_id)
+    with _publish_lock(output_dir):            # two runs at once would interleave their copies into latest/
+        _place(stage, run_dir, f'runs/{run_id}')
+        if latest:
+            _swap_in(stage, output_dir / 'latest', run_id)
     return run_dir
+
+
+@contextlib.contextmanager
+def _publish_lock(output_dir):
+    """Hold OUTPUT_DIR/.publish.lock while a run is copied in, so publications into one OUTPUT_DIR never overlap
+    (a scheduled run and a manual one, say). The lock file is created exclusively; a run that finds it waits up to
+    LOCK_WAIT_SECONDS, then stops with E30 without writing anything. A lock older than LOCK_STALE_SECONDS was left by
+    a run that stopped without cleaning up, and is removed."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+    lock = output_dir / LOCK_NAME
+    deadline = time.monotonic() + LOCK_WAIT_SECONDS
+    while True:
+        try:
+            fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError:
+            try:
+                age = time.time() - lock.stat().st_mtime
+            except OSError:
+                continue                                 # released meanwhile: try again
+            if age > LOCK_STALE_SECONDS:
+                with contextlib.suppress(OSError):
+                    lock.unlink()
+                continue
+            if time.monotonic() >= deadline:
+                raise OutputError('E30', f'another run is still publishing to OUTPUT_DIR ({LOCK_NAME} has been there '
+                                         f'for {int(age // 60)} minutes); this run was not published and latest/ was '
+                                         'not changed',
+                                  f'wait for the other run to finish and run again; if no run is going, delete '
+                                  f'OUTPUT_DIR/{LOCK_NAME} first') from None
+            time.sleep(LOCK_POLL_SECONDS)
+            continue
+        except OSError as e:
+            raise OutputError('E30', f'could not create {LOCK_NAME} in OUTPUT_DIR: {_why(e)}. This run was not '
+                                     'published and latest/ was not changed',
+                              'check that OUTPUT_DIR can be written (free space, permissions) and run again') from None
+        with os.fdopen(fd, 'w') as fh:
+            fh.write(f'{os.getpid()} {dt.datetime.now():%Y-%m-%dT%H:%M:%S}\n')
+        break
+    try:
+        yield
+    finally:
+        with contextlib.suppress(OSError):
+            lock.unlink()
 
 
 def _place(stage, target, label):
@@ -320,20 +377,26 @@ def _place(stage, target, label):
 def _swap_in(stage, target, run_id):
     """Replace the folder `target` (latest/) as a whole by a copy of the staged run, so it never mixes two runs.
 
-    The copy, all but manifest.json, goes to latest.new/ beside it. os.replace onto an existing folder fails on
-    Windows, so latest/ is first renamed aside to latest.old/, then latest.new/ is renamed to latest/ and latest.old/
-    deleted. manifest.json is copied in last, as a new file, so a flow watching latest/manifest.json starts only once
+    The copy, all but manifest.json, goes to latest.new-<id>/ beside it (a name of this run's own; the caller holds
+    the publication lock). os.replace onto an existing folder fails on Windows, so latest/ is first renamed aside to
+    latest.old-<id>/, then latest.new-<id>/ is renamed to latest/ and the old copy deleted. manifest.json is copied
+    in last, as a new file, so a flow watching latest/manifest.json starts only once
     the whole run is in place (a OneDrive or SharePoint folder rename keeps the files' modified times). On Windows a
     file open in Excel (or held by OneDrive) makes renaming its folder fail: after the retries latest/ is put back as
     it was and E30 says latest/ was not updated."""
-    new = target.with_name(target.name + '.new')
-    old = target.with_name(target.name + '.old')
+    token = f'{os.getpid()}-{secrets.token_hex(3)}'          # this run's own staging names
+    new = target.with_name(f'{target.name}.new-{token}')
+    old = target.with_name(f'{target.name}.old-{token}')
     had = target.exists()
     files = _staged_files(stage)
     manifest = files.pop() if files and files[-1].relative_to(stage).as_posix() == 'manifest.json' else None
     kept = ('latest/ was not updated (it still holds the previous run)' if had else 'latest/ was not created') + \
         f'; this run is in runs/{run_id}/'
-    for leftover in ((new, old) if had else (new,)):      # without latest/, latest.old/ may be its only copy
+    # earlier runs' leftovers (the publication lock is held, so no other run is using them); without latest/, a
+    # latest.old-.../ may be the only copy of the previous run, so it stays until this run's latest/ is in place
+    stale = sorted(target.parent.glob(target.name + '.new*')) + \
+        (sorted(target.parent.glob(target.name + '.old*')) if had else [])
+    for leftover in (d for d in stale if d.is_dir()):
         if leftover.exists():
             shutil.rmtree(leftover, ignore_errors=True)
             if leftover.exists():
@@ -369,7 +432,8 @@ def _swap_in(stage, target, run_id):
                               f'close the files, rename {old.name}/ to latest/ (or run again)') from None
         raise OutputError('E30', f'could not replace latest/: {_why(e, LOCKED_IN)}. {kept}',
                           'close the files in latest/ and run again') from None
-    shutil.rmtree(old, ignore_errors=True)       # a leftover is removed by the next run
+    for previous in sorted(target.parent.glob(target.name + '.old*')):    # superseded by this run's latest/
+        shutil.rmtree(previous, ignore_errors=True)                       # a locked leftover goes next time
     if manifest is not None:
         try:
             _atomic_copy(manifest, target / 'manifest.json')

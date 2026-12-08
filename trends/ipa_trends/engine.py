@@ -343,10 +343,12 @@ def _run(P, verbose, out):
         warn.add('W17', f'{near} serial(s) with tickets are missing from the equipment list but would match it if case '
                         'or leading zeros were ignored; they are left out, as in the original analysis',
                  'check whether either export changed how serial numbers are written')
-    # a month with far fewer case rows than usual suggests a broken or partial export
-    months = tickets[~outside].groupby(tickets.ts.dt.to_period('M')).size()
-    full = months.iloc[1:-1] if len(months) > 2 else months.iloc[0:0]
-    low = full[full < 0.2 * months.median()]
+    # a month with far fewer case rows than usual, or none at all, suggests a broken or partial export: every month
+    # of the covered window counts, including months with no rows (a groupby over the rows would skip those)
+    months = case_months(tickets.loc[~outside, 'ts'], d0, d1)
+    full = months.iloc[1:-1] if len(months) > 2 else months.iloc[0:0]          # the first and last can be partial
+    typical = months[months > 0].median() if (months > 0).any() else 0
+    low = full[full < 0.2 * typical]
     if len(low):
         warn.add('W03', f'{len(low)} month(s) hold under 20% of the usual number of case rows ('
                         f'{", ".join(str(m) for m in low.index)}); the export may be incomplete',
@@ -447,7 +449,9 @@ def _run(P, verbose, out):
     facts = {'tickets': tfacts, 'population': popres['facts'], 'comparison': _jsonable(cinfo),
              'cohorts': _jsonable(kinfo), 'data_window': [f'{d0:%Y-%m-%d}', f'{d1 - pd.Timedelta(days=1):%Y-%m-%d}'],
              'extracted_at': f'{extracted:%Y-%m-%d}', 'extracted_at_source': extracted_src,
-             'inputs': {'case_export': case_meta, 'equipment_lists': eq_meta},
+             'inputs': {'case_export': case_meta, 'equipment_lists': eq_meta,
+                        'request_types_local_sha256': INP.local_reference_sha(P),
+                        'export_date_from_mtime': INP.export_mtime_date(P, case_meta['created'], case_path)},
              'clusters': len(clusters), 'bootstrap_weights_fingerprint': PRIV.weights_fingerprint(W),
              'model_pool_label': pool_label, 'cohort_bins': [b[0] for b in bins],
              'blank_category_limit': blank_limit}
@@ -469,6 +473,21 @@ def _jsonable(o):
     if isinstance(o, (np.floating,)):
         return float(o)
     return o
+
+
+def case_months(ts, d0, d1):
+    """Case rows per calendar month over the covered window [d0, d1), with 0 for a month that has no rows."""
+    def month(x):
+        x = pd.Timestamp(x)
+        return (x.tz_localize(None) if x.tzinfo is not None else x).to_period('M')
+    stamps = pd.to_datetime(ts)
+    if getattr(stamps.dt, 'tz', None) is not None:
+        stamps = stamps.dt.tz_localize(None)
+    counts = stamps.dt.to_period('M').value_counts()
+    first, last = month(d0), month(pd.Timestamp(d1) - pd.Timedelta(days=1))
+    if len(counts):
+        first, last = min(first, counts.index.min()), max(last, counts.index.max())
+    return counts.reindex(pd.period_range(first, last, freq='M'), fill_value=0).astype(int)
 
 
 def data_quality(grid, tickets, popres, t, mp, unl, unplanned_window, P):
@@ -580,19 +599,30 @@ def real_strings(P):
 
 
 def scan_notebook(P, path):
-    """Number of output fields of an executed notebook that contain a real identifier."""
+    """Number of places in an executed notebook that show a real identifier. Everything the filed copy keeps is read:
+    every cell's source (Markdown and code, cells a user added included), every text output (tracebacks too) and
+    the metadata, except the kernel's description and Jupyter's execution timestamps, which the machine writes. The
+    notebook's own wording is package text (notebook_text.py), so it is trusted like every other package string."""
     import nbformat
     nb = nbformat.read(str(path), as_version=4)
-    texts = []
+    ansi = re.compile(r'\x1b\[[0-9;]*[A-Za-z]')
+
+    def joined(v):
+        return ''.join(v) if isinstance(v, list) else str(v)
+    texts = [str(s) for s in FX.json_strings({k: v for k, v in nb.metadata.items()
+                                              if k not in ('kernelspec', 'language_info')})]
     for cell in nb.cells:
+        texts.append(joined(cell.get('source', '')))
+        texts += [str(s) for s in FX.json_strings({k: v for k, v in cell.get('metadata', {}).items()
+                                                  if k != 'execution'})]
         for o in cell.get('outputs', []):
             if 'text' in o:
-                texts.append(''.join(o['text']) if isinstance(o['text'], list) else str(o['text']))
-            for mime in ('text/plain', 'text/html', 'text/markdown'):
-                v = o.get('data', {}).get(mime)
-                if v:
-                    texts.append(''.join(v) if isinstance(v, list) else str(v))
-            if o.get('ename'):
-                texts.append(str(o.get('evalue', '')))
+                texts.append(joined(o['text']))
+            for mime, v in o.get('data', {}).items():
+                if mime.startswith('text/') or mime.endswith('json'):
+                    texts.append(joined(v) if not isinstance(v, dict) else ' '.join(map(str, FX.json_strings(v))))
+            if o.get('output_type') == 'error':
+                texts += [str(o.get('ename', '')), str(o.get('evalue', ''))]
+                texts += [ansi.sub('', str(t)) for t in o.get('traceback', [])]
     hits = PRIV.scan_texts(texts, PRIV.output_strings(real_strings(P), P), 'notebook')   # the publish scan's words
     return int(sum(hits.values()))

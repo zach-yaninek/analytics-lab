@@ -291,7 +291,9 @@ append**. Column types are in `schema.json`.
 | `executed_notebook.ipynb` | Only in `runs/<run_id>/` (or beside a failure record), and only with `--engine notebook`: the executed notebook, after its privacy scan, without the injected parameter values |
 
 `OUTPUT_DIR` also holds `failed/<stamp>/error.txt` for each run that stopped (see *When something is wrong*) and,
-for a moment while `latest/` is replaced, `latest.new/` or `latest.old/`.
+for a moment while `latest/` is replaced, `latest.new-<id>/` or `latest.old-<id>/` and `.publish.lock`. Only one run
+at a time copies into an `OUTPUT_DIR` (a scheduled run and a manual one, say): the other waits for the lock (up to 10
+minutes, then E30 with nothing changed); a lock left by a run that stopped is removed after an hour.
 
 ## Sharing
 
@@ -302,8 +304,8 @@ Nothing is sent automatically, and no email credentials live in the code. Pick o
 - **B. Power Automate.** Keep `OUTPUT_DIR` in a OneDrive or SharePoint folder. A flow triggers when
   `latest/manifest.json` changes, reads `distribution_ready` and `run_id` (to avoid duplicates), and sends the PDF
   and summary to the list or posts them in Teams. Runs are staged outside `OUTPUT_DIR` and copied in only after
-  every check and the privacy scan pass. `latest/` is then replaced as a whole: a complete copy (`latest.new/`) is
-  renamed into place and the old one (`latest.old/`) removed, and `latest/manifest.json` is written last, as a new
+  every check and the privacy scan pass. `latest/` is then replaced as a whole: a complete copy (`latest.new-<id>/`)
+  is renamed into place and the old one (`latest.old-<id>/`) removed, and `latest/manifest.json` is written last, as a new
   file. So the flow never sees a half-written run or a mix of two runs, and a back-run, which leaves `latest/`
   alone, does not trigger it. Because the folder is replaced, OneDrive or SharePoint version history for the files
   in `latest/` starts again with each run; `runs/<run_id>/` keeps every run. This has not yet been tried on
@@ -314,7 +316,10 @@ Nothing is sent automatically, and no email credentials live in the code. Pick o
 
 The manual cycle above is the main process, because the Salesforce export is done by hand. To automate the run
 itself, schedule it daily with `--only-if-new`: it skips the run until the inputs change. This works for any
-frequency, including ones a calendar can't express, such as every 5 months.
+frequency, including ones a calendar can't express, such as every 5 months. "The inputs" means everything that can
+change the numbers: the parameters, the files' contents, each equipment list's snapshot date (renaming a list to
+correct its date counts), the contents of `REQUEST_TYPES_LOCAL`, and the export date when it comes from the file's
+modified time.
 
 A scheduled task starts in another folder and without the virtual environment, so call `ipa-trends` by its full
 path inside `.venv`:
@@ -379,7 +384,7 @@ the log cannot be written, E99 says so and still shows only the error's type.
 | E22 | Unknown, misspelt or wrong-case parameter, an invalid value, or a parameter file that is missing or not valid YAML or JSON | The message gives the right name (`RERUN_FREQUENCY`, not `rerun_frequency`) or value, or the file's line and column. In the notebook, after correcting a name, use Restart & Run All |
 | E24 | No reporting period overlaps the data | Check `PERIOD_EDGES` and the export dates |
 | E25 | `LATEST_PERIOD` is not a final period of this run, or `BASELINE_MONTHS` is shorter than a period | Use a label or start date (`period_key`) from `periods.csv`; leave `BASELINE_MONTHS` empty or make it longer |
-| E30 | `OUTPUT_DIR` could not be written: a file in `latest/` or `runs/<run_id>/` is open (Excel, OneDrive) or read-only, or the disk is full. `latest/` is replaced as a whole, so it normally still holds the previous run; the message says what was and was not updated (and, if `latest/` could not be put back, that the previous run is in `latest.old/`) | Close the file and run again |
+| E30 | `OUTPUT_DIR` could not be written: a file in `latest/` or `runs/<run_id>/` is open (Excel, OneDrive) or read-only, or the disk is full. `latest/` is replaced as a whole, so it normally still holds the previous run; the message says what was and was not updated (and, if `latest/` could not be put back, that the previous run is in `latest.old-<id>/`). Also when another run is still publishing to the same `OUTPUT_DIR` after 10 minutes (`.publish.lock`) | Close the file and run again; for the lock, wait for the other run, or delete `OUTPUT_DIR/.publish.lock` if no run is going |
 | E31 | `OUTPUT_DIR` is inside a git repository and not ignored | Move it outside, or under `data/` |
 | C01 | A runtime check failed (numbers would not add up) | Send the code and manifest to the MIT team |
 | P01 | The privacy scan found a real identifier in an output (with `--engine notebook`, also in the executed notebook) | Send the field names (not the contents) to the MIT team; a model or Category word that equals a one-word city, location or note can be listed in `PRIVACY_ALLOW` |
@@ -388,7 +393,7 @@ the log cannot be written, E99 says so and still shows only the error's type.
 | Warning | Meaning |
 |---|---|
 | W01 | Tickets outside `DATA_START`..`DATA_END` were left out |
-| W03 | **Blocking.** A month has under 20% of the usual case rows (incomplete export?) |
+| W03 | **Blocking.** A month inside the export's window has under 20% of the usual case rows, or none at all (incomplete export?) |
 | W04 | Trouble Code × Category combinations missing from the reference (see `unmapped.csv`); affected groups may go untested. For a renamed or split Category, map each new name to the old name in `CATEGORY_ALIASES` so its series continues; use `REQUEST_TYPES_LOCAL` only for genuinely new combinations |
 | W07 | The newest equipment list is much older or newer than the case data |
 | W08 | Machines without (readable) install dates were left out |
@@ -419,7 +424,8 @@ the log cannot be written, E99 says so and still shows only the error's type.
 - Real strings are read into memory for matching, the account bootstrap and the privacy scan.
 - The scan checks every table, the manifest, chart text, the report and the email before anything is published.
   The executed-notebook scan applies only to `ipa-trends run --engine notebook`, which publishes nothing until the
-  notebook's outputs pass it too. A notebook saved from Jupyter, or written by papermill, is not scanned: keep such
+  notebook passes it too. It reads everything the filed copy keeps: every cell (Markdown and code, cells you added
+  included), every output and the metadata. A notebook saved from Jupyter, or written by papermill, is not scanned: keep such
   copies out of shared folders. The notebook that `--engine notebook` files (in `runs/<run_id>/`, or beside a
   failure record in `failed/<stamp>/`) leaves out the injected parameter values (the manifest lists the parameters),
   but its outputs still show the run folder's full path, which can include your user name; the manifest shortens
