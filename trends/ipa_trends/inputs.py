@@ -8,7 +8,9 @@ format per column. Only the needed columns are kept; Trouble Reported is turned 
 dropped. Messages give codes, counts, column names and Excel row numbers, never cell values.
 
 The ticket table runs the copied CASE_VIEWS (Zac's unplanned-ticket definition) verbatim in an in-memory SQLite
-database, then the copied monitoring rule and request-type mapping.
+database, then the copied monitoring rule and request-type mapping. Trouble Codes reach the views as IPA classifies
+them: TROUBLE_CODE_ALIASES first, then a planned-work code written another way ('Preventive Maintenance') is read as
+the code the views name (W28), so a respelt code cannot turn planned work into unplanned tickets.
 """
 import datetime as dt
 import difflib
@@ -49,6 +51,8 @@ OPEN_STATUSES = ('Dispatch',)
 KNOWN_RECORD_TYPES = ('scrubEx / SD Case', 'alEx Case', 'General Case', 'ScrubBank', 'ScrubExchange', 'Install Case',
                       '.')
 EXCLUDED_GROUPS = ('Planned work', 'Cancelled request', 'Duplicate case')          # CASE_VIEWS' service_cases
+# the planned-work Trouble Codes, read from the verbatim CASE_VIEWS ('Preventative Maintenance', 'Installation')
+PLANNED_CODES = tuple(re.findall(r"'([^']*)'", re.search(r'trouble_code IN \(([^)]*)\)', C.CASE_VIEWS).group(1)))
 UNMAPPED = 'Unmapped'
 NO_ACCOUNT = '[no account]'
 UNKNOWN = 'Unknown'
@@ -411,6 +415,27 @@ def to_eastern(ts, tz, warn):
 
 
 # ------------------------------------------------------------------------------------------------ tickets
+def code_key(code):
+    """A Trouble Code without its spelling: case-folded, punctuation and spacing removed, and 'preventative' read as
+    'preventive' (IPA's planned-work code is written both ways)."""
+    return re.sub(r'[\W_]+', '', str(code).casefold()).replace('preventative', 'preventive')
+
+
+PLANNED_KEYS = {code_key(c): c for c in PLANNED_CODES}
+
+
+def normalise_planned_codes(codes):
+    """Trouble Codes that differ from a planned-work code of CASE_VIEWS only in case, punctuation, spacing or
+    'preventive' for 'preventative' ('Preventive Maintenance', 'INSTALLATION') are rewritten to that code, so the
+    verbatim views count them as planned work: otherwise a respelt code would turn planned work into unplanned
+    tickets. Returns (codes, the written code of each rewritten row, None elsewhere)."""
+    written = pd.Series(None, index=codes.index, dtype=object)
+    target = codes.map(lambda c: PLANNED_KEYS.get(code_key(c)) if c is not None else None)
+    hit = target.notna() & (codes != target)
+    written[hit] = codes[hit]
+    return codes.where(~hit, target), written
+
+
 def load_reference(params):
     """The frozen v0 request-type reference plus local additions (which may not redefine a v0 row)."""
     ref = pd.read_csv(REFERENCE, dtype=str, keep_default_na=False)
@@ -466,6 +491,12 @@ def build_tickets(frame, meta, params, warn):
         t[new] = frame[col].map(C.clean) if col in frame else None
     if params.CATEGORY_ALIASES:
         t['category'] = t.category.map(lambda c: params.CATEGORY_ALIASES.get(c, c) if c is not None else None)
+    # Trouble Codes are read as IPA classifies them before the verbatim views see them: TROUBLE_CODE_ALIASES first
+    # (a renamed code), then a respelt planned-work code is read as that code
+    if params.TROUBLE_CODE_ALIASES:
+        t['trouble_code'] = t.trouble_code.map(lambda c: params.TROUBLE_CODE_ALIASES.get(c, c) if c is not None
+                                               else None)
+    t['trouble_code'], respelt = normalise_planned_codes(t.trouble_code)
     t['monitoring'] = frame['Trouble Reported'].map(F.monitoring_template).astype(bool)
 
     opened, dfacts = parse_dates(frame['Date/Time Opened'], 'Date/Time Opened', 'case export', params.DATE_FORMAT,
@@ -511,6 +542,14 @@ def build_tickets(frame, meta, params, warn):
         n_drop = int(t.case_number.duplicated().sum())
         t = t[~t.case_number.duplicated()].copy()
         warn.add('W16', f'case export: {n_drop} identical duplicate row(s) were dropped')
+    respelt = respelt.reindex(t.index).dropna()
+    if len(respelt):
+        forms = pd.DataFrame({'written': respelt, 'code': t.trouble_code[respelt.index]}).value_counts()
+        forms = sorted(forms.items(), key=lambda kv: (-kv[1], kv[0]))
+        warn.add('W28', f'case export: {len(respelt)} ticket(s) have a planned-work Trouble Code written another way '
+                        '(' + '; '.join(f"'{w}' read as '{c}': {n}" for (w, c), n in forms) + '); they count as '
+                        'planned work, as the code they stand for',
+                 'none needed; a renamed code that no spelling rule recognises can be mapped in TROUBLE_CODE_ALIASES')
 
     # Zac's service_group and the unplanned population, by the verbatim views
     conn = sqlite3.connect(':memory:')
@@ -568,6 +607,7 @@ def build_tickets(frame, meta, params, warn):
              'cancelled': int((t.service_group == 'Cancelled request').sum()),
              'duplicate': int((t.service_group == 'Duplicate case').sum()), 'unplanned': int(t.unplanned.sum()),
              'monitoring_all_rows': int(t.monitoring.sum()), 'opened_text_values': dfacts['text_values'],
+             'planned_codes_respelt': len(respelt),
              'unmapped_tickets': int(combos.tickets.sum()) if len(combos) else 0,
              'unmapped_combinations': len(combos), 'request_types_hash': FU.request_types_hash(REFERENCE)}
     return t.reset_index(), combos, code_groups, facts, all_accounts

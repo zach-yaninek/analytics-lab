@@ -599,6 +599,28 @@ def test_taxonomy_gate_appeared_and_vanished():
     assert {'Door', 'Mechanical', 'Unmapped'} <= every and moved == set()
 
 
+def test_unmapped_guard_holds_back_all_ticket_tests():
+    """Unmapped combinations above MAX_UNMAPPED_SHARE of the latest period's unplanned tickets (a renamed planned-work
+    code would count planned work as unplanned tickets) hold back the all-ticket tests with a reason giving the share,
+    and make W04 blocking; other periods' unmapped tickets do not count."""
+    from ipa_trends import engine
+    grid = CAD.period_grid(CAD.Cadence(3), T('2026-01-01'), T('2026-10-01'))
+    u = pd.DataFrame({'ts': pd.date_range('2026-07-01', periods=100, freq='20h'), 'unmapped': np.arange(100) < 6})
+    assert CMP.unmapped_guard(u, grid, 2, 0.05, 'quarter') == (
+        6, 100, "possible taxonomy change: 6.0% of the latest quarter's unplanned tickets have a Trouble Code x "
+                'Category missing from the reference')
+    u['unmapped'] = np.arange(100) < 5                                  # 5% is not above MAX_UNMAPPED_SHARE
+    early = pd.DataFrame({'ts': pd.date_range('2026-01-05', periods=50, freq='D'), 'unmapped': True})
+    assert CMP.unmapped_guard(pd.concat([u, early], ignore_index=True), grid, 2, 0.05) == (5, 100, '')
+    w = INP.Warnings()
+    w.add('W04', '12 unplanned ticket(s) in 2 Trouble Code x Category combination(s) are not in the request-type '
+                 'reference (see unmapped.csv); groups they affect may go untested', 'old fix')
+    engine.unmapped_blocks(w, {'unmapped_tickets_latest': 6, 'unplanned_tickets_latest': 100}, '2026 Q3')
+    assert len(w.items) == 1 and w.items[0]['blocking'] and 'TROUBLE_CODE_ALIASES' in w.items[0]['fix']
+    assert 'may go untested; in 2026 Q3, 6 of the 100 unplanned tickets (6.0%) have such a combination' in \
+        w.items[0]['message']
+
+
 def test_two_sided_p():
     assert abs(stats.two_sided_p(np.array([1.959964]))[0] - 0.05) < 1e-6
     assert np.isnan(stats.two_sided_p(np.array([np.nan]))[0])
@@ -669,6 +691,38 @@ def test_cohort_call_rule():
     assert close(p_call[0], 4e-3) and close(p_call[2], 3e-4) and close(p_call[4], 4e-3) and close(p_call[8], 4e-3)
     assert close(p_call[9], 1.0) and all(close(p_call[i], 1.0) for i in (1, 3, 5, 6, 7, 10))
     assert list(age_like) == [False, True] + [False] * 9
+
+
+def test_cohort_taxonomy_gate():
+    """Cohort rows are held back as the comparison holds back its cells (every level of the groups unmapped
+    combinations block, the Category level of groups with new, appeared or vanished Categories, the all-ticket rows
+    when unmapped tickets exceed MAX_UNMAPPED_SHARE), and so is a Category whose fleet series starts or stops within
+    the history, because the same-age ratio spans the whole history (a renamed Category's 2026 installs read 17.5x
+    their same-age comparators on the synthetic fixture)."""
+    hist, win = list(range(10)), [6, 7, 8, 9]                 # ten final periods, the window is the last four
+    mp = pd.DataFrame({'period_pos': hist, 'months': 1000.0,
+                       'new': [0] * 8 + [30, 30],             # starts in the window (a new name): 36 expected before
+                       'old': [30] * 5 + [0] * 5,             # stops before the window (an old name): 60 expected in it
+                       'mid': [0] * 3 + [30] * 7,             # starts before the window: it has tickets there
+                       'steady': [30] * 10, 'rare': [0] * 8 + [2, 2]})       # 'rare': 2.4 expected before the window
+    assert COH.broken_series(mp, hist, win, ['new', 'old', 'mid', 'steady', 'rare'], 10) == ['new', 'old']
+    assert COH.broken_series(mp, hist, win, ['new'], 40) == [] and COH.broken_series(mp, win, win, ['new'], 10) == []
+    c = pd.DataFrame({'issue_key': ['all', 'group|Door', 'category|Door|Deposit Door', 'group|Electronics',
+                                    'category|Electronics|Touchscreen', 'category|Mechanical|SAM',
+                                    'category|Network|Firewall'],
+                      'issue_level': ['all', 'group', 'category', 'group', 'category', 'category', 'category'],
+                      'issue_group': ['', 'Door', 'Door', 'Electronics', 'Electronics', 'Mechanical', 'Network']})
+    held = "possible taxonomy change: 6.0% of the latest quarter's unplanned tickets have ..."
+    tax = {'taxonomy_blocked_groups': ['Door'], 'taxonomy_blocked_category_groups': ['Electronics', 'Mechanical'],
+           'taxonomy_moved_groups': ['Mechanical'], 'all_tickets_held_back': held}
+    why = COH.taxonomy_reasons(c, tax, broken=['category|Network|Firewall', 'category|Electronics|Touchscreen'])
+    assert list(why) == [held, 'possible taxonomy change (unmapped Categories)',
+                         'possible taxonomy change (unmapped Categories)', '',
+                         'possible taxonomy change (new Categories in this group)',
+                         'possible taxonomy change (a Category in this group appeared or disappeared)',
+                         'possible taxonomy change (this Category starts or stops within the history)']
+    assert list(COH.taxonomy_reasons(c, None)) == [''] * 7
+    assert list(COH.taxonomy_reasons(c, {**tax, 'all_tickets_held_back': ''}))[0] == ''
 
 
 def test_cohort_window_labels_and_history():
@@ -990,6 +1044,47 @@ def test_unmapped_combinations_count_only_unmapped_tickets():
                                                                                         some.category))
 
 
+def test_planned_codes_read_through_spelling_and_aliases():
+    """A planned-work Trouble Code written another way ('Preventive Maintenance', other case, spacing or punctuation)
+    is read as the code CASE_VIEWS names, so planned work stays out of the unplanned tickets, and W28 counts the
+    rows; a rename no spelling rule recognises is classified through TROUBLE_CODE_ALIASES, before the views run."""
+    assert INP.PLANNED_CODES == ('Preventative Maintenance', 'Installation')        # read from the verbatim views
+    assert INP.code_key(' Preventive-MAINTENANCE ') == INP.code_key('Preventative Maintenance')
+    assert INP.code_key('Preventive Maint.') != INP.code_key('Preventative Maintenance')
+    codes = ['Preventive Maintenance', 'PREVENTATIVE  maintenance', 'installation', 'Preventative Maintenance',
+             'Scheduled Maintenance', 'Preventive Maint.', 'Electronics', None]
+    n = len(codes)
+    frame = pd.DataFrame({'Case Number': [f'C{i}' for i in range(n)], 'Account Name': 'Fake Clinic 1',
+                          'Serial #': [f'S{i}' for i in range(n)],
+                          'Date/Time Opened': [dt.datetime(2026, 7, 1 + i, 9) for i in range(n)],
+                          'Case Record Type': 'General Case', 'Status': 'Trouble Closed', 'Trouble Code': codes,
+                          'Trouble Code Category': ['Annual', None, None, 'Annual', 'Paid PM', 'Annual', 'Touchscreen',
+                                                    None], 'Trouble Reported': 'Fake text'},
+                         index=pd.Index(range(2, n + 2), name='excel_row')).astype(object)
+    frame = frame.where(frame.notna(), None)
+
+    def read(aliases=None):
+        w = INP.Warnings()
+        t, _, _, facts, _ = INP.build_tickets(frame.copy(), {}, CFG.resolve({'TROUBLE_CODE_ALIASES': aliases or {}}),
+                                              w)
+        return t, facts, {x['code']: x for x in w.items}
+    t, facts, w = read()
+    assert list(t.service_group == 'Planned work') == [True] * 4 + [False] * 4
+    assert facts['planned'] == 4 and facts['planned_codes_respelt'] == 3 and facts['unplanned'] == 4
+    assert list(t.trouble_code[:3]) == ['Preventative Maintenance', 'Preventative Maintenance', 'Installation']
+    assert w['W28']['message'].startswith('case export: 3 ticket(s) have a planned-work Trouble Code written another '
+                                          "way ('PREVENTATIVE  maintenance' read as 'Preventative Maintenance': 1; ")
+    assert not w['W28']['blocking'] and 'TROUBLE_CODE_ALIASES' in w['W28']['fix']
+    t, facts, w = read({'Scheduled Maintenance': 'Preventative Maintenance'})
+    assert facts['planned'] == 5 and t.service_group[4] == 'Planned work' and facts['planned_codes_respelt'] == 3
+    try:
+        CFG.resolve({'TROUBLE_CODE_ALIASES': ['Scheduled Maintenance']})
+    except ConfigError as e:
+        assert e.code == 'E22' and 'TROUBLE_CODE_ALIASES' in e.message
+    else:
+        raise AssertionError('a list accepted as TROUBLE_CODE_ALIASES')
+
+
 def test_case_months_include_months_without_rows():
     """The completeness check (W03) sees every month of the covered window, a month with no case rows included."""
     from ipa_trends import engine
@@ -998,6 +1093,30 @@ def test_case_months_include_months_without_rows():
     assert [str(p) for p in m.index] == ['2026-01', '2026-02', '2026-03', '2026-04'] and m['2026-02'] == 0
     aware = ts.dt.tz_localize('America/New_York')
     assert engine.case_months(aware, aware.min().normalize(), aware.max().normalize() + pd.Timedelta(days=1)).equals(m)
+
+
+def test_completeness_check_counts_whole_edge_months():
+    """W03 judges an edge month when the window covers it whole: a DATA_END declared at a quarter's end whose last
+    month has no rows is blocking (that month used to be skipped as possibly partial, and the quarter went out final
+    with two months of tickets), and so is an empty first month with DATA_START on its first day. A partly covered
+    edge month stays out of the check and of the typical month."""
+    from ipa_trends import engine
+    days = pd.date_range('2026-01-01', '2026-08-31 23:00', freq='7h')        # January to August, ~106 rows a month
+
+    def w03(d0, d1, stamps=days):
+        w = INP.Warnings()
+        engine.completeness_check(pd.Series(stamps), T(d0), T(d1), w)
+        return [(x['code'], x['message'], x['blocking']) for x in w.items]
+    out = w03('2026-01-01', '2026-10-01')                 # DATA_END 2026-09-30, September missing
+    assert len(out) == 1 and out[0][0] == 'W03' and '(2026-09)' in out[0][1] and out[0][2]
+    assert w03('2026-01-01', '2026-09-01') == []          # the window ends with August: nothing is missing
+    assert w03('2026-01-01', '2026-09-16') == []          # September partly covered (and empty): not judged
+    late = days[days >= '2026-01-28']                     # January holds its last four days only
+    assert w03('2026-01-28', '2026-09-01', late) == []    # a partly covered first month is not judged
+    out = w03('2026-01-01', '2026-09-01', late)           # DATA_START 2026-01-01: January is covered whole
+    assert len(out) == 1 and '(2026-01)' in out[0][1]
+    mid = days[(days < '2026-04-01') | (days >= '2026-05-01')]
+    assert '(2026-04)' in w03('2026-01-15', '2026-08-20', mid)[0][1]     # an interior month, as before
 
 
 def test_reader_tolerances():
@@ -1282,7 +1401,8 @@ def test_latest_swap_survives_a_lock():
             elif 'manifest' in what:                                    # no manifest: --only-if-new runs again
                 assert state() == {'rates.csv': '2', 'charts/b.png': '2'} and not list(out.glob('latest.old*'))
             else:
-                assert state() == first and sorted(p.name for p in out.iterdir()) == ['latest', 'runs'], what
+                assert state() == first and sorted(p.name for p in out.iterdir()) == [PUB.LOCK_NAME, 'latest',
+                                                                                      'runs'], what
         assert state(out / 'runs' / 'run2') == state(two)                # the run folder itself was published
     finally:
         os.replace, PUB.RETRY_WAITS = real, waits
@@ -1297,13 +1417,88 @@ def test_latest_swap_survives_a_lock():
     finally:
         os.replace = real
     assert state() == {'rates.csv': '2', 'charts/b.png': '2', 'manifest.json': '2'}
-    assert sorted(p.name for p in out.iterdir()) == ['latest', 'runs']
+    assert sorted(p.name for p in out.iterdir()) == [PUB.LOCK_NAME, 'latest', 'runs']      # the lock file stays
     # latest/ is swapped as a folder, and its manifest.json arrives last, as a new file (a flow watches it)
     aside = next(i for i, c in enumerate(calls) if c[0] == 'latest' and c[1].startswith('latest.old-'))
     moved_in = next(i for i, c in enumerate(calls) if c[0].startswith('latest.new-') and c[1] == 'latest')
     assert aside < moved_in < len(calls) - 1
     assert calls[-1] == ('manifest.json.partial', 'latest/manifest.json')
     assert not [c for c in calls if c[1].startswith('latest.new') and c[1].endswith('/manifest.json')]
+
+
+def _published(P, real, label='2026 Q3', warnings=(), models=('LVD-Remote-2.0',), case='a'):
+    """publish.publish() on a hand-made run (nothing is read): every table is empty except strata.csv, which lists
+    `models`; `case` stands for the case export's bytes (another value, another run_id)."""
+    from types import SimpleNamespace
+    from ipa_trends import publish as PUB
+    inputs = {'case_export': {'file': 'IPA_CaseHistory_2026-11-15.xlsx', 'sha256': case * 64},
+              'equipment_lists': [{'file': 'IPA_Active_Equipment_list_2026-11-14.xlsx', 'sha256': 'b' * 64,
+                                   'snapshot_date': '2026-11-14'}]}
+    run = SimpleNamespace(params=P.public(), summary={'latest_label': label}, warnings=list(warnings), checks=[],
+                          tables={'strata': pd.DataFrame({'stratum_dim': 'model', 'member': list(models)})},
+                          facts={'inputs': inputs, 'data_window': ['2024-01-01', '2026-11-14'],
+                                 'extracted_at': '2026-11-15', 'extracted_at_source': 'parameter'})
+    return PUB.publish(run, {'real': real}, P, out=lambda *a, **k: None)
+
+
+def test_runs_not_ready_to_distribute_leave_latest_alone():
+    """Only a run ready to distribute (a final period, no blocking warning) replaces latest/, the dashboard feed. A run
+    that is not ready goes to runs/<run_id>/ only, like a back-run, and latest/ keeps the last ready run; the manifest,
+    the console and the email say so, naming its run folder; when a run is both, not being ready is named first.
+    (run_tests.py publishes a missing-month export.)"""
+    import contextlib
+    import io
+    import json
+    from types import SimpleNamespace
+    from ipa_trends import cli
+    from ipa_trends import publish as PUB
+    d = Path(tempfile.mkdtemp())
+    P = CFG.resolve({'OUTPUT_DIR': str(d / 'out'), 'MAKE_CHARTS': False, 'MAKE_REPORT': False})
+    real = PRIV.real_sets({'Fake Memorial Hospital 017'}, set(), set(), {})
+    latest = d / 'out' / 'latest'
+
+    def state():
+        return {p.relative_to(latest).as_posix(): p.read_bytes() for p in latest.rglob('*') if p.is_file()}
+    first = _published(P, real)
+    kept = state()
+    assert first['latest_dir'] == latest and json.loads(kept['manifest.json'])['run_id'] == first['run_id']
+    missing = {'code': 'W03', 'message': 'the month 2025-11 has no case rows', 'blocking': True}
+    for label, warnings, case in (('2026 Q3', [missing], 'c'), (None, [], 'd')):        # blocked; no final period
+        held = _published(P, real, label, warnings, case=case)
+        man = json.loads((held['run_dir'] / 'manifest.json').read_text())
+        assert state() == kept, 'latest/ was replaced by a run that is not ready to distribute'
+        note = f"not ready to distribute: latest/ was not changed; the files are in runs/{held['run_id']}/"
+        assert held['latest_dir'] is None and held['latest_note'] == note
+        assert (held['run_dir'] / 'rates_final.csv').exists()
+        assert (man['distribution_ready'], man['replaces_latest'], man['latest_note']) == (False, False, note), man
+    again = _published(P, real, case='e')                       # a ready run replaces latest/ again
+    assert json.loads(state()['manifest.json'])['run_id'] == again['run_id'] != first['run_id']
+    assert json.loads(state()['manifest.json'])['replaces_latest'] is True
+
+    def result(label='2026 Q3', *blocking):
+        return SimpleNamespace(summary={'latest_label': label}, warnings=[{'code': 'W20', 'blocking': False}] + [
+            {'code': c, 'blocking': True} for c in blocking])
+    assert PUB.distribution_ready(result()) and not PUB.distribution_ready(result('2026 Q3', 'W03'))
+    assert not PUB.distribution_ready(result(None))                       # no final period: rates only
+    held = 'not ready to distribute: latest/ was not changed; the files are in runs/r1/'
+    assert [PUB.latest_note(latest, ready, 'r1') for latest, ready in ((True, True), (False, False), (False, True))] \
+        == [None, held, 'a back-run: latest/ was not changed']
+    said = io.StringIO()
+    with contextlib.redirect_stdout(said):
+        cli._print_result(SimpleNamespace(summary={}, warnings=[], paths={
+            'run_dir': '/x/runs/r1', 'latest_dir': None, 'distribution_ready': False, 'latest_note': held}))
+    assert f'Outputs: /x/runs/r1 ({held})' in said.getvalue() and 'back-run' not in said.getvalue(), said.getvalue()
+    for params, ready, says in (({}, True, 'Dashboard tables: latest/rates_final.csv'),
+                                ({}, False, 'Dashboard tables: runs/run/rates_final.csv (not ready to distribute: '
+                                            'latest/ was not changed)'),
+                                ({'LATEST_PERIOD': '2025 Q4'}, True, 'Dashboard tables: runs/run/rates_final.csv '
+                                                                     '(a back-run: latest/ was not changed)'),
+                                ({'LATEST_PERIOD': '2025 Q4'}, False, 'runs/run/rates_final.csv (not ready')):
+        R, REP = _report_run([_report_change('fleet', 'Fleet', 'all', 'All unplanned tickets', 'not_flagged', 1.05,
+                                             0.9, 1.2, 0.5, 4)], **params)
+        R.ready = ready
+        email = '\n'.join(t for _, t in REP._email_lines(R, pdf=False))
+        assert says in email, (params, ready, email)
 
 
 def test_rerun_key_holds_dates_and_taxonomy():
@@ -1347,10 +1542,10 @@ def test_rerun_key_holds_dates_and_taxonomy():
 
 
 def test_publication_is_serialized_per_output_dir():
-    """Runs publishing into one OUTPUT_DIR at the same time take turns (OUTPUT_DIR/.publish.lock): latest/ ends as one
-    whole run, never a manifest without its tables, and no staging folder or lock is left. A held lock makes a run
-    wait, then stop with E30 without writing anything; a stale lock (left by a run that stopped) is removed."""
-    import os
+    """Runs publishing into one OUTPUT_DIR at the same time take turns (an OS lock on OUTPUT_DIR/.publish.lock):
+    latest/ ends as one whole run, never a manifest without its tables, and no staging folder is left. A lock held by
+    another process makes a run wait, then stop with E30 without writing anything. The OS releases it when that
+    process ends, however it ends: the lock file it leaves never blocks a later run, and no run deletes it."""
     import threading
     import time
     from ipa_trends import publish as PUB
@@ -1387,25 +1582,118 @@ def test_publication_is_serialized_per_output_dir():
     latest = {p.relative_to(out / 'latest').as_posix(): p.read_text() for p in (out / 'latest').rglob('*')
               if p.is_file()}
     assert len(latest) == 31 and len(set(latest.values())) == 1, latest      # one whole run, manifest included
-    assert sorted(p.name for p in out.iterdir()) == ['latest', 'runs']
+    assert {p.name for p in out.iterdir()} - {PUB.LOCK_NAME} == {'latest', 'runs'}      # no staging folder is left
     lock, saved = out / PUB.LOCK_NAME, (PUB.LOCK_WAIT_SECONDS, PUB.LOCK_POLL_SECONDS)
-    lock.write_text('12345 held by another run')
+    # another process (a run publishing) holds the lock until it is killed, as a run that stops does
+    (d / 'holder.py').write_text('import sys, time\nfrom pathlib import Path\nsys.path.insert(0, sys.argv[1])\n'
+                                 'from ipa_trends import publish as PUB\nwith PUB._publish_lock(Path(sys.argv[2])):\n'
+                                 '    print("held", flush=True)\n    time.sleep(120)\n', encoding='utf-8')
+    holder = subprocess.Popen([sys.executable, '-I', '-B', str(d / 'holder.py'), str(TRENDS), str(out)],
+                              stdout=subprocess.PIPE, text=True)
     PUB.LOCK_WAIT_SECONDS, PUB.LOCK_POLL_SECONDS = 0.3, 0.05
     try:
+        assert holder.stdout.readline().strip() == 'held', 'the other process did not take the lock'
+        t0 = time.monotonic()
         try:
             PUB.place_run(stages[0], out, 'held')
         except OutputError as e:
-            assert e.code == 'E30' and e.exit_code == 2 and 'another run is still publishing' in e.message
+            held = e
         else:
             raise AssertionError('no E30 while another run holds the lock')
-        assert not (out / 'runs' / 'held').exists() and lock.exists()
-        stale = time.time() - PUB.LOCK_STALE_SECONDS - 60
-        os.utime(lock, (stale, stale))
-        PUB.place_run(stages[0], out, 'after')
-        assert not lock.exists() and (out / 'runs' / 'after' / 'manifest.json').read_text() == 's0'
+        assert held.code == 'E30' and held.exit_code == 2 and 'another run is still publishing' in held.message
+        assert time.monotonic() - t0 >= 0.3 and not (out / 'runs' / 'held').exists() and lock.exists()
+        holder.kill()                                 # stops without cleaning up: its lock file stays on disk
+        holder.wait(30)
+        lock.write_text('12345 2026-12-08T03:00:00\n')  # as an earlier version left it: content does not matter
+        PUB.LOCK_WAIT_SECONDS = 10                    # time for Windows to release a dead process's lock
+        t0 = time.monotonic()
+        try:
+            PUB.place_run(stages[0], out, 'after')
+        except OutputError as e:
+            raise AssertionError(f'a lock file left by a run that stopped blocked the next run: {e.message}') from None
+        assert time.monotonic() - t0 < 5 and (out / 'runs' / 'after' / 'manifest.json').read_text() == 's0'
+        assert sorted(p.name for p in out.iterdir()) == [PUB.LOCK_NAME, 'latest', 'runs']    # the lock file stays
+        assert 'nothing to delete' in held.fix, held.fix                     # deleting the lock file is never the fix
     finally:
+        holder.kill()
+        holder.wait(30)
+        holder.stdout.close()
         PUB.LOCK_WAIT_SECONDS, PUB.LOCK_POLL_SECONDS = saved
-        lock.unlink(missing_ok=True)
+
+
+def test_publication_lock_admits_one_run_when_two_see_an_old_lock():
+    """The review's race: two runs start while a lock file left by a run that stopped hours ago is on disk. With a
+    lock file deleted when it looked stale, both saw it as stale, one deleted it and took a new lock, and the other then
+    deleted that live lock and published at the same time. The hooks force exactly that order (each look at the lock
+    file waits until both runs have looked; a second deletion waits until a run is publishing). Only one run may be
+    publishing at any moment, both must publish, and no run may delete the lock file."""
+    import contextlib
+    import os
+    import threading
+    import time
+    from ipa_trends import publish as PUB
+    d = Path(tempfile.mkdtemp())
+    for k in range(2):
+        (d / f's{k}').mkdir()
+        (d / f's{k}' / 'rates.csv').write_text(f's{k}')
+        (d / f's{k}' / 'manifest.json').write_text(f's{k}')
+    out = d / 'out'
+    out.mkdir()
+    lock = out / PUB.LOCK_NAME
+    lock.write_text('4242 2026-12-08T03:00:00\n')                         # left by a run that stopped
+    os.utime(lock, (time.time() - 7200, time.time() - 7200))
+    looked, entered, second = threading.Barrier(2, timeout=5), threading.Event(), threading.Event()
+    seen, guard, errors = {'inside': 0, 'most': 0, 'deleted': 0}, threading.Lock(), []
+    real = Path.stat, Path.unlink, PUB._place, PUB.LOCK_POLL_SECONDS
+
+    def stat(self, *a, **k):
+        st = real[0](self, *a, **k)
+        if self.name == PUB.LOCK_NAME and not looked.broken:
+            with contextlib.suppress(threading.BrokenBarrierError):
+                looked.wait()                                             # both runs have seen the old lock
+        return st
+
+    def unlink(self, *a, **k):
+        if self.name == PUB.LOCK_NAME:
+            with guard:
+                seen['deleted'] += 1
+                n = seen['deleted']
+            if n == 2:
+                entered.wait(5)                                           # the first run is publishing by now
+        return real[1](self, *a, **k)
+
+    def place(stage, target, label):
+        with guard:
+            seen['inside'] += 1
+            seen['most'] = max(seen['most'], seen['inside'])
+            if seen['inside'] > 1:
+                second.set()
+        entered.set()
+        second.wait(1.0)                                                  # stay while a second run could come in
+        try:
+            return real[2](stage, target, label)
+        finally:
+            with guard:
+                seen['inside'] -= 1
+
+    def publish(k):
+        try:
+            PUB.place_run(d / f's{k}', out, f'run{k}', latest=False)
+        except Exception as e:                                            # noqa: BLE001 - asserted below
+            errors.append(e)
+    Path.stat, Path.unlink, PUB._place, PUB.LOCK_POLL_SECONDS = stat, unlink, place, 0.05
+    try:
+        threads = [threading.Thread(target=publish, args=(k,)) for k in range(2)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(60)
+    finally:
+        Path.stat, Path.unlink, PUB._place, PUB.LOCK_POLL_SECONDS = real
+    assert not errors, errors
+    assert seen['most'] == 1, f"{seen['most']} runs were publishing at the same time"
+    assert seen['deleted'] == 0 and lock.exists(), f"the lock file was deleted {seen['deleted']} time(s)"
+    assert [(out / 'runs' / f'run{k}' / 'manifest.json').read_text() for k in range(2)] == ['s0', 's1']
 
 
 def test_notebook_error_codes():
@@ -1502,11 +1790,98 @@ def test_notebook_copy_leaves_out_parameter_values():
     for published, says in ((True, 'manifest.json'), (False, 'keeps no record')):
         path = d / f'nb_{published}.ipynb'
         nbformat.write(nb, str(path))
-        cli._redact_parameters(path, published=published)
+        cli._prepare_filed_copy(path, published=published)
         text = path.read_text(encoding='utf-8')
         assert 'Fake Memorial' not in text and 'someone' not in text and 'x.ipynb' not in text, text
         assert says in text and 'print(1)' in text
         nbformat.validate(nbformat.read(str(path), as_version=4))
+
+
+def _shown_as_images(name):
+    """A notebook that shows `name` only in images, in every way a notebook can: a Markdown cell's attachments (an
+    SVG, base64-encoded as Jupyter stores it, and a PNG), an SVG output, an HTML output with an SVG data: URI, a
+    Markdown cell with one, inline SVG in an HTML output, and a PNG, PDF, JavaScript and widget view (with its saved
+    state). Its text outputs (Markdown, HTML, JSON) hold only words the scan accepts."""
+    import base64
+    import nbformat
+    svg = f'<svg xmlns="http://www.w3.org/2000/svg" width="300" height="40"><text x="5" y="25">{name}</text></svg>'
+    svg64 = base64.b64encode(svg.encode()).decode()
+    png64 = base64.b64encode(b'\x89PNG\r\n\x1a\n' + name.encode()).decode()   # stands for a PNG that shows the name
+    nb = nbformat.v4.new_notebook()
+    md = nbformat.v4.new_markdown_cell('Site notes: ![a](attachment:note.svg) ![b](attachment:chart.png)\n\n'
+                                       f'<img src="data:image/svg+xml;base64,{svg64}" alt="note">')
+    md['attachments'] = {'note.svg': {'image/svg+xml': svg64}, 'chart.png': {'image/png': png64}}
+    code = nbformat.v4.new_code_cell('show()')
+    out = nbformat.v4.new_output
+    view = {'model_id': 'wm7f3e', 'version_major': 2, 'version_minor': 0}
+    code.outputs = [
+        out('display_data', data={'image/svg+xml': svg, 'text/plain': '<IPython.core.display.SVG object>'}),
+        out('display_data', data={'text/html': f'<p>Chart</p><img src="data:image/svg+xml;base64,{svg64}">'}),
+        out('display_data', data={'image/png': png64, 'text/plain': '<Figure size 640x480 with 1 Axes>'},
+            metadata={'image/png': {'width': 400}}),
+        out('display_data', data={'application/pdf': png64, 'application/javascript': f'element.text("{name}")',
+                                  'application/vnd.jupyter.widget-view+json': view, 'text/plain': 'Image(value=...)'}),
+        out('display_data', data={'text/markdown': f'- Deposit Door: higher ![x](data:image/png;base64,{png64})',
+                                  'application/json': {'periods': ['2026 Q3'], 'tickets': [12, 3]}}),
+        out('execute_result', execution_count=1, data={'text/html': f'<div>{svg}</div><p>Door: normal</p>',
+                                                       'text/plain': 'kept'})]
+    nb.cells = [md, code]
+    nb.metadata['widgets'] = {'application/vnd.jupyter.widget-state+json': {
+        'state': {'wm7f3e': {'model_name': 'ImageModel', 'state': {'value': png64}}}, 'version_major': 2}}
+    return nb, svg64, png64
+
+
+def test_notebook_copy_keeps_only_what_the_scan_reads():
+    """The filed copy of an executed notebook keeps only what its privacy scan reads: no cell attachment, no output
+    format but text/plain, text/markdown, text/html and JSON (an image, SVG included, a PDF, JavaScript or a widget
+    view becomes a short note), no widget state, no data: URI and no inline SVG drawing. A synthetic account name
+    that the notebook shows in images only is then in the copy in no form, and the scan of the copy is 0."""
+    import nbformat
+    from ipa_trends import cli, engine
+    name = 'Fake Community Clinic 012'
+    nb, svg64, png64 = _shown_as_images(name)
+    d = Path(tempfile.mkdtemp())
+    path = d / 'executed.ipynb'
+    nbformat.write(nb, str(path))
+    cli._prepare_filed_copy(path)
+    text = path.read_text(encoding='utf-8')
+    for shown in (name, svg64[:24], svg64[-24:], png64[:24], 'element.text', 'ImageModel', 'wm7f3e'):
+        assert shown not in text, shown
+    kept = nbformat.read(str(path), as_version=4)
+    nbformat.validate(kept)
+    md, code = kept.cells
+    assert 'attachments' not in md and md.source.startswith('Site notes: ') and cli.ATTACHMENTS_LEFT_OUT in md.source
+    assert not re.search(r'data:[^,\s]*,', text, re.I) and '<svg' not in text and 'widgets' not in kept.metadata
+    formats = [sorted(o.get('data', {})) for o in code.outputs]
+    assert formats == [['text/plain'], ['text/html'], ['text/plain'], ['text/plain'],
+                       ['application/json', 'text/markdown'], ['text/html', 'text/plain']], formats
+    notes = [o.data.get('text/plain') for o in code.outputs]
+    assert notes[0] == notes[2] == notes[3] == cli.LEFT_OUT and 'charts/' in cli.LEFT_OUT
+    assert code.outputs[2].metadata == {}                               # the PNG's size went with it
+    assert code.outputs[1].data['text/html'] == '<p>Chart</p><img src="">'
+    assert code.outputs[4].data['text/markdown'] == '- Deposit Door: higher ![x]()'
+    assert code.outputs[4].data['application/json'] == {'periods': ['2026 Q3'], 'tickets': [12, 3]}
+    assert code.outputs[5].data['text/html'] == f'<div>{cli.SVG_LEFT_OUT}</div><p>Door: normal</p>'
+    real = PRIV.real_sets({name}, set(), set(), {'text': set(), 'digit': set()})
+    saved = engine.real_strings
+    engine.real_strings = lambda P: real
+    try:
+        assert engine.scan_notebook(CFG.resolve(), path) == 0
+    finally:
+        engine.real_strings = saved
+    # text the scan reads is kept as it was, and a text that only mentions data (not a data: URI) is not touched
+    plain = nbformat.v4.new_notebook()
+    cell = nbformat.v4.new_markdown_cell('2026 Q1 starts before the data: 80 of 90 days covered, metadata: none')
+    run = nbformat.v4.new_code_cell('x')
+    run.outputs = [nbformat.v4.new_output('stream', name='stdout', text='Door: 3 tickets\n'),
+                   nbformat.v4.new_output('display_data', data={'text/markdown': '**Fleet:** 6.4',
+                                                                'text/plain': '<Markdown>'})]
+    plain.cells = [cell, run]
+    nbformat.write(plain, str(d / 'plain.ipynb'))
+    cli._prepare_filed_copy(d / 'plain.ipynb')
+    again = nbformat.read(str(d / 'plain.ipynb'), as_version=4)
+    assert [c.source for c in again.cells] == [c.source for c in plain.cells]
+    assert again.cells[1].outputs == plain.cells[1].outputs
 
 
 def test_notebook_engine_publishes_after_the_scan():
@@ -1578,21 +1953,145 @@ def test_notebook_engine_publishes_after_the_scan():
             sys.modules['papermill'] = saved[1]
 
 
+def test_notebook_only_if_new_reads_the_notebook_parameters():
+    """--engine notebook --only-if-new compares the latest run with the parameters the notebook will run with: its
+    parameters cell overlaid with the parameter file and --set. After a quarterly run, editing the cell to monthly
+    runs and publishes a monthly run; an unchanged notebook with unchanged inputs is skipped; a cell whose values
+    cannot be read without running it (a value that is not a literal, a parameter set in another cell) never is."""
+    import contextlib
+    import io
+    import json
+    import os
+    import shutil
+    import nbformat
+    from ipa_trends import cli, engine, nbexec
+    from ipa_trends import publish as PUB
+    d = Path(tempfile.mkdtemp())
+    (d / 'tmp').mkdir()
+    raw, out, scratch = d / 'raw', d / 'out', d / 'ticket_trends.ipynb'
+    raw.mkdir()
+    for f in ('IPA_CaseHistory_2026-11-15.xlsx', 'IPA_Active_Equipment_list_2026-11-14.xlsx'):
+        wb = openpyxl.Workbook()
+        wb.active['A1'] = f                       # the rerun key reads the files' bytes and dates only
+        wb.save(raw / f)
+    shutil.copy(TRENDS / 'ticket_trends.ipynb', scratch)
+    runs = []
+
+    def fake(notebook, out_path, params, cwd=None, kernel_name='python3'):  # the kernel: its cell, then the injected
+        ns = {}
+        exec(next(c.source for c in nbformat.read(str(notebook), as_version=4).cells
+                  if 'parameters' in c.metadata.get('tags', [])), ns)
+        ns.update(params)
+        P = CFG.resolve(CFG.collect(ns))
+        key = PUB.input_key(P.public(), INP.key_inputs(P, *INP.find_inputs(P, INP.Warnings())))
+        runs.append(f"r{len(runs)}_{P.public()['RERUN_FREQUENCY']}_{key[:8]}")
+        handoff = Path(os.environ['IPA_TRENDS_RESULT'])
+        (handoff.parent / 'stage').mkdir()
+        (handoff.parent / 'stage' / 'manifest.json').write_text(json.dumps({'input_key': key,
+                                                                             'parameters': P.public()}))
+        nbformat.write(nbformat.v4.new_notebook(), str(out_path))
+        handoff.write_text(json.dumps({'ok': True, 'run_id': runs[-1], 'output_dir': str(P.output_dir),
+                                       'staged': str(handoff.parent / 'stage'), 'latest_dir': str(out / 'latest'),
+                                       'distribution_ready': True, 'params': P.public(), 'summary': {},
+                                       'warnings': []}))
+
+    def run(*extra):
+        said = io.StringIO()
+        with contextlib.redirect_stdout(said):
+            rc = cli.main(['run', '--engine', 'notebook', '--set', f'CASE_EXPORTS={raw}/IPA_CaseHistory_*.xlsx',
+                           '--set', f'EQUIPMENT_LISTS={raw}/IPA_Active_Equipment_list_*.xlsx', '--set',
+                           f'OUTPUT_DIR={out}', '--quiet'] + list(extra))
+        assert rc == 0, rc
+        return 'Nothing new' in said.getvalue()
+
+    def latest():
+        return json.loads((out / 'latest' / 'manifest.json').read_text())['parameters']['RERUN_FREQUENCY']
+
+    def edit(nb_path, change):
+        nb = nbformat.read(str(nb_path), as_version=4)
+        change(nb, next(c for c in nb.cells if 'parameters' in c.metadata.get('tags', [])))
+        nbformat.write(nb, str(nb_path))
+
+    def cell_text(old, new):
+        def change(nb, cell):
+            assert old in cell.source
+            cell.source = cell.source.replace(old, new)
+        return change
+    saved = nbexec.execute, sys.modules.get('papermill'), engine.scan_notebook, tempfile.tempdir, cli.NOTEBOOK
+    nbexec.execute, sys.modules['papermill'], tempfile.tempdir, cli.NOTEBOOK = fake, None, str(d / 'tmp'), scratch
+    engine.scan_notebook = lambda P, path: 0     # the workbooks above hold nothing to scan for
+    try:
+        assert not run() and latest() == '3M' and len(runs) == 1                  # a quarterly run
+        assert run('--only-if-new') and len(runs) == 1                            # nothing new: skipped
+        edit(scratch, cell_text("RERUN_FREQUENCY = 'quarterly'", "RERUN_FREQUENCY = 'monthly'"))
+        assert not run('--only-if-new') and len(runs) == 2 and latest() == '1M'   # the cell says monthly: it runs
+        assert run('--only-if-new') and len(runs) == 2                            # and is then up to date
+        assert not run('--only-if-new', '--set', 'RERUN_FREQUENCY=quarterly') and latest() == '3M'   # --set wins
+        assert run('--only-if-new', '--set', 'RERUN_FREQUENCY=quarterly') and len(runs) == 3
+        edit(scratch, cell_text("RERUN_FREQUENCY = 'monthly'", "RERUN_FREQUENCY = 'quarter' + 'ly'"))
+        assert not run('--only-if-new') and not run('--only-if-new') and len(runs) == 5   # not a literal: never skipped
+        assert not list((d / 'tmp').iterdir())
+    finally:
+        nbexec.execute, engine.scan_notebook, tempfile.tempdir, cli.NOTEBOOK = saved[0], saved[2], saved[3], saved[4]
+        if saved[1] is None:
+            sys.modules.pop('papermill', None)
+        else:
+            sys.modules['papermill'] = saved[1]
+
+    # what the notebook will run with, read from copies of the committed notebook
+    def read(change, name):
+        path = d / f'{name}.ipynb'
+        shutil.copy(TRENDS / 'ticket_trends.ipynb', path)
+        edit(path, change)
+        return cli._cell_parameters(path)
+
+    def add_cell(source):
+        return lambda nb, cell: nb.cells.insert(nb.cells.index(cell) + 1, nbformat.v4.new_code_cell(source))
+    assert read(lambda nb, cell: None, 'same') == CFG.DEFAULTS
+    assert read(cell_text('# ---- Cadence', 'import os  # ---- Cadence'), 'ignored') == CFG.DEFAULTS
+    other = add_cell('%matplotlib inline\nfrom IPython.display import HTML, SVG\nsite = 1')   # no parameter
+    assert read(other, 'other') == CFG.DEFAULTS
+    assert read(cell_text("REPORT_TITLE = 'IPA service-ticket trends'", "REPORT_TITLE = 'Trends'"), 'title') == {
+        **CFG.DEFAULTS, 'REPORT_TITLE': 'Trends'}
+    for name, change in (('untagged', lambda nb, cell: cell.metadata.update(tags=[])),
+                         ('not_literal', cell_text('N_BOOT = 2000', 'N_BOOT = 2 * 1000')),
+                         ('magic_in_cell', cell_text('# ---- Cadence', '%load_ext autoreload')),
+                         ('other_cell', add_cell("OUTPUT_DIR = 'elsewhere'")),
+                         ('loop', add_cell('for N_BOOT in (400,):\n    pass')),
+                         ('imported', add_cell('from settings import N_BOOT')),
+                         ('defined', add_cell('def OUTPUT_DIR():\n    pass')),
+                         ('star', add_cell('from os.path import *'))):
+        assert read(change, name) is None, name
+    assert cli._cell_parameters(d / 'missing.ipynb') is None
+    # names the notebook would stop on (E22): the run is not skipped, so the notebook says so
+    for name, change in (('typo', cell_text("RERUN_FREQUENCY = 'quarterly'", "RERUN_FREQUENCEY = 'monthly'")),
+                         ('lower', cell_text("RERUN_FREQUENCY = 'quarterly'", "rerun_frequency = 'monthly'"))):
+        read(change, name)
+        cli.NOTEBOOK = d / f'{name}.ipynb'
+        try:
+            assert cli._notebook_run_params(CFG.resolve()) is None, name
+        finally:
+            cli.NOTEBOOK = saved[4]
+
+
 def test_notebook_show_says_where_the_outputs_are():
-    """The notebook says '(also copied to latest/)' only when latest/ was replaced; a back-run says it was not."""
+    """The notebook says '(also copied to latest/)' only when latest/ was replaced; a back-run says it was not, and
+    so does a run that is not ready to distribute, which names its run folder instead."""
     from types import SimpleNamespace
     from ipa_trends import notebook as NB
     shown, real = [], NB._display
     NB._display = lambda: (shown.append, (lambda s: s), (lambda filename: filename), (lambda s: s))
     try:
-        for latest in ('/x/latest', None):
+        for latest, ready in (('/x/latest', True), (None, True), (None, False)):
             NB.show(SimpleNamespace(summary={'latest_label': '2025 Q2', 'frequency_name': 'quarterly'}, tables={},
                                     warnings=[], paths={'run_dir': '/x/runs/r', 'latest_dir': latest,
-                                                        'distribution_ready': True}))
+                                                        'distribution_ready': ready}))
     finally:
         NB._display = real
     assert 'also copied to `latest/`' in shown[0] and 'back-run' not in shown[0]
     assert 'a back-run: `latest/` was not changed' in shown[1] and 'also copied' not in shown[1]
+    assert 'not ready to distribute: `latest/` was not changed; the files are in `runs/r/`' in shown[2], shown[2]
+    assert 'back-run' not in shown[2] and 'also copied' not in shown[2] and 'Ready to distribute: **no**' in shown[2]
 
 
 def test_notebook_says_where_the_failure_is_recorded():
@@ -1640,6 +2139,59 @@ def test_privacy_allow_never_covers_an_identifier():
     assert PRIV.scan_texts(['install cohort Unknown', 'install date unknown'],
                            PRIV.for_outputs(real, vocab, []), 'x') == {}
     assert PRIV.scan_texts(['model AB1234'], PRIV.for_outputs(real, vocab, ['AB1234']), 'x') == {'x': 1}
+
+
+def test_privacy_counts_short_and_numeric_account_names():
+    """Every account name counts, whatever its length: a three-letter account typed into REPORT_TITLE, or a fully
+    numeric account name inside a label, stops publication (P01) with nothing published. Text accounts match whole
+    words; numeric ones whole cells and tokens of four or more digits. Cities, locations and notes keep the length and
+    digit filters, and no account is exempt, by the trusted words or by PRIVACY_ALLOW."""
+    from ipa_trends.errors import PrivacyError
+    d = Path(tempfile.mkdtemp())
+    real = PRIV.real_sets({'Fake Memorial Hospital 017', 'Zqx', '40917', '417'}, {'FT9000123'}, set(),
+                          {'text': {'Zqx', 'Ada', 'Testville 05', '2207'}, 'digit': {'10098'}})
+
+    def published(out, models, **params):
+        P = CFG.resolve({'OUTPUT_DIR': str(d / out), 'MAKE_CHARTS': False, 'MAKE_REPORT': False, **params})
+        try:
+            return _published(P, real, models=models), None
+        except PrivacyError as e:
+            return None, e
+    for out, what, models, params in (
+            ('title', 'a 3-letter account typed into REPORT_TITLE', ['LVD-Remote-2.0'],
+             {'REPORT_TITLE': 'Trends for Zqx'}),
+            ('label', 'a numeric account name in a model label', ['LVD-Remote-2.0', 'LVD 40917'], {})):
+        paths, e = published(out, models, **params)
+        assert e is not None and e.code == 'P01' and e.exit_code == 1, f'{what} was published'
+        assert not (d / out / 'runs').exists() and not (d / out / 'latest').exists(), what
+    paths, e = published('clean', ['LVD-Remote-2.0', 'Zqxa 4091'], REPORT_TITLE='Service-ticket trends')
+    assert e is None and paths['latest_dir'].exists(), e
+    s = PRIV.output_strings(real, CFG.resolve({'PRIVACY_ALLOW': ['Zqx']}))
+    assert 'zqx' in s['text'] and {'40917', '417'} <= s['digit'] and not {'ada', '2207'} & (s['text'] | s['digit'])
+    hits = {t: PRIV.scan_texts([t], s, 'x') for t in ('Trends for Zqx', 'ZQX-2 site', 'zqxa', 'model LVD 40917',
+                                                      '40917', '409170', '417', 'model 417', '2207 visits')}
+    assert {t for t, h in hits.items() if h} == {'Trends for Zqx', 'ZQX-2 site', 'model LVD 40917', '40917',
+                                                 '417'}, hits
+    word = PRIV.real_sets({'All'}, set(), set(), {'text': {'All'}})          # an account named like a package word
+    assert 'all' in PRIV.trusted_vocabulary(CFG.resolve())
+    assert 'all' in PRIV.output_strings(word, CFG.resolve({'PRIVACY_ALLOW': ['All']}))['text']
+
+
+def test_privacy_label_for_a_blank_account_is_not_a_name():
+    """'[no account]', the package's own label for machines listed without an Account Name, is not a real name: W22
+    quotes it in the manifest, and a list with a blank Account Name still publishes (it stopped with P01)."""
+    from ipa_trends.errors import PrivacyError
+    from ipa_trends.inputs import NO_ACCOUNT
+    real = PRIV.real_sets({'Fake Memorial Hospital 017', NO_ACCOUNT}, set(), set(), {})
+    P = CFG.resolve({'OUTPUT_DIR': str(Path(tempfile.mkdtemp()) / 'out'), 'MAKE_CHARTS': False, 'MAKE_REPORT': False})
+    w22 = {'code': 'W22', 'message': f'equipment list: 3 machine(s) have no Account Name; grouped as {NO_ACCOUNT!r}',
+           'fix': None, 'blocking': False}
+    try:
+        paths = _published(P, real, warnings=[w22], models=('LVD-Remote-2.0', NO_ACCOUNT))
+    except PrivacyError as e:
+        raise AssertionError(f'a list with a blank Account Name stopped: {e.code} {e.message}') from None
+    assert paths['latest_dir'].exists() and 'no account' not in real['text'] | real['accounts']
+    assert 'fake memorial hospital 017' in real['accounts']
 
 
 def test_privacy_vocabulary_holds_trusted_words_only():
@@ -1746,6 +2298,47 @@ def test_notebook_scan_reads_every_retained_cell():
         def metadata(nb):
             nb.metadata['papermill'] = {'default_parameters': {'REPORT_TITLE': 'Fake Community Clinic 012'}}
         assert scan(metadata) == 1
+    finally:
+        engine.real_strings = saved
+
+
+def test_notebook_scan_reads_svg_and_attachments():
+    """Belt and braces: the filed copy keeps no SVG and no attachment, but a notebook that still holds them is read:
+    an SVG output's text, an SVG attachment (base64-encoded, as Jupyter stores it), an attachment's file name, an
+    output's metadata and a JSON list (which used to stop the scan with a TypeError)."""
+    import nbformat
+    from ipa_trends import engine
+    name = 'Fake Community Clinic 012'
+    real = PRIV.real_sets({name}, set(), set(), {'text': set(), 'digit': set()})
+    shown, svg64, _ = _shown_as_images(name)
+    d = Path(tempfile.mkdtemp())
+
+    def scan(cell):
+        nb = nbformat.v4.new_notebook()
+        nb.cells = [cell]
+        path = d / f'nb{len(list(d.iterdir()))}.ipynb'
+        nbformat.write(nb, str(path))
+        return engine.scan_notebook(CFG.resolve(), path)
+
+    def outputs(*outs):
+        cell = nbformat.v4.new_code_cell('show()')
+        cell.outputs = list(outs)
+        return cell
+
+    def attached(attachments):
+        cell = nbformat.v4.new_markdown_cell('![a](attachment:a)')
+        cell['attachments'] = attachments
+        return cell
+    saved = engine.real_strings
+    engine.real_strings = lambda P: real
+    try:
+        assert scan(outputs(shown.cells[1].outputs[0])) == 1                           # an SVG output
+        assert scan(attached({'note.svg': {'image/svg+xml': svg64}})) == 1               # an SVG attachment
+        assert scan(attached({f'{name}.png': {'image/png': 'iVBORw0KGgo='}})) == 1       # its file name
+        assert scan(outputs(nbformat.v4.new_output('display_data', data={'text/plain': 'x'},
+                                                   metadata={'title': name}))) == 1
+        assert scan(outputs(nbformat.v4.new_output('display_data', data={'application/json': [1, name]}))) == 1
+        assert scan(attached({'chart.png': {'image/png': 'iVBORw0KGgo='}})) == 0
     finally:
         engine.real_strings = saved
 

@@ -13,9 +13,12 @@ are copied here as literals.
 
 Usage
   python -I trends/tests/make_trend_fixture.py --out DIR [--seed 7] [--null] [--variant NAME] [--snapshots N]
-                                               [--scale 1.0] [--split-from YYYY-MM-DD]
+                                               [--scale 1.0] [--split-from YYYY-MM-DD] [--rename-to TEXT]
+                                               [--pm-share 0.016]
   truth = build(out, seed=7, null=False, variant=None, snapshots=1, scale=1.0)    # from a test (returns truth)
-  (split_from='YYYY-MM-DD' moves the category_split date; the default is 2026-07-01)
+  (split_from='YYYY-MM-DD' moves the category_split date, 2026-07-01 by default; rename_to='TEXT' is the code
+  trouble_code_rename writes, 'Preventive Maintenance' by default; pm_share is the preventative-maintenance volume
+  as a share of the unplanned intensity, 0.016 by default: IPA's planned work can be far more common than that)
 
 The same arguments always give the same data and the same file bytes (fixed workbook created/modified properties
 and zip timestamps). Random draws come from separate streams, so --null changes only the planted tickets: the
@@ -72,9 +75,9 @@ Tickets (window 2024-01-01..2026-11-14 inclusive, Eastern)
   quarters before, on every issue (fleet-wide the ages balance: about +0.5%).
   Other rows (about 6% of all rows): Cancelled Request (Miscellaneous; rate 3.2% of the unplanned intensity),
   Duplicate Case (Miscellaneous; 0.6% of unplanned tickets get a copy opened 5-180 minutes later), Preventative
-  Maintenance (Category Annual / Paid PM / blank; 1.6%, business days), and for 7% of machines installed inside the
-  window one Installation ticket or Install Case 0-14 days after install (30% of Install Cases carry a repair code,
-  which must still count as planned work).
+  Maintenance (Category Annual / Paid PM / blank; 1.6%, or --pm-share, business days), and for 7% of machines
+  installed inside the window one Installation ticket or Install Case 0-14 days after install (30% of Install Cases
+  carry a repair code, which must still count as planned work).
   Field realism: Case Record Type 'General Case' ('alEx Case' for alEx, 'Install Case' for installs); Status
   'Trouble Closed' (88%), 'Closed', 'Case Closed', 'Ricoh-Closed'; 2% of tickets name another account; 0.3% of
   serials carry stray spaces; Sub Category blank for 31%; 2% of unplanned tickets are monitoring tickets whose
@@ -105,7 +108,8 @@ Variants (--variant NAME; each changes only what it says)
   category_split       from 2026-07-01 (or --split-from) 'Deposit Door' is written 'Deposit Door - Latch' or
                        'Deposit Door - Sensor' (50/50), an IPA taxonomy change.
   trouble_code_rename  from 2026-07-01 'Preventative Maintenance' is written 'Preventive Maintenance' (planned work
-                       would leak into unplanned).
+                       would leak into unplanned), or the code --rename-to gives ('Scheduled Maintenance', a rename
+                       that no spelling rule can recognise).
   duplicate_case       one Case Number appears twice with different contents (Status, Category, Sub Category,
                        closed time and resolution differ); the copy follows the original row.
   text_dates           'Date/Time Opened' is text 'MM/DD/YYYY HH:MM AM/PM' on every row.
@@ -115,6 +119,8 @@ Variants (--variant NAME; each changes only what it says)
   closed_only          rows with Status 'Dispatch' are dropped (a report filtered to closed cases).
   quarter_end_filter   only tickets opened up to 2026-09-30 are written and the export is dated 2026-10-15 (file
                        name and created property); closed times after the export are pulled back before it.
+  missing_last_month   quarter_end_filter with every row opened in September 2026 dropped as well: run with DATA_END
+                       '2026-09-30', it is a declared full quarter whose last month is missing.
   baseline_spike       Computer Board x3 fleet-wide during October 2025 only (a one-month spike in the baseline).
   removed_2x           removed machines have twice the listed rate instead of 1.5x (run with --snapshots 1 to test
                        survivorship).
@@ -130,7 +136,7 @@ Variants (--variant NAME; each changes only what it says)
                        install cohort differs from machines of the same age in other cohorts.
 
 truth.json
-  seed, null, variant, scale, window [first, last day], extract_date, snapshots [dates], case_file,
+  seed, null, variant, scale, pm_share, window [first, last day], extract_date, snapshots [dates], case_file,
   equipment_files, counts {case_rows, unplanned, planned, cancelled, duplicate, monitoring, listed_machines_newest,
   removed_serials, third_party_machines, missing_install_dates, open_tickets, unmapped_tickets,
   unlisted_never_listed_tickets, tickets_before_install, plus removed_machines_generated, removed_serial_tickets,
@@ -239,7 +245,9 @@ SPIKE_MONTH = ('2025-10-01', '2025-11-01')
 EARLY_BLANK = ('2024-01-01', '2024-03-01', 0.15)
 OPEN_FROM, OPEN_SHARE = '2026-10-26', 0.40
 SPLIT_FROM = '2026-07-01'
+RENAMED_PM = 'Preventive Maintenance'           # trouble_code_rename's default spelling
 QUARTER_END = ('2026-10-01', '2026-10-15')      # quarter_end_filter: first day not written, export date
+LAST_MONTH = '2026-09-01'                       # missing_last_month: September 2026 is not written either
 
 # ------------------------------------------------------------------------------------------------ fleet
 N_LISTED, N_ACCOUNTS, N_THIRD_PARTY = 4800, 150, 60
@@ -297,13 +305,16 @@ VARIANTS = {
     'sheet_name': "case sheet named 'Report 1', no Summary sheet",
     'header_alias': "'Trouble Code Category' written as 'Trouble Code Cat.'",
     'category_split': "from 2026-07-01 'Deposit Door' written 'Deposit Door - Latch' / 'Deposit Door - Sensor'",
-    'trouble_code_rename': "from 2026-07-01 'Preventative Maintenance' written 'Preventive Maintenance'",
+    'trouble_code_rename': "from 2026-07-01 'Preventative Maintenance' written 'Preventive Maintenance' (or "
+                           "--rename-to)",
     'duplicate_case': "one Case Number appears twice with different contents",
     'text_dates': "'Date/Time Opened' as text 'MM/DD/YYYY HH:MM AM/PM'",
     'mixed_dates': "'Date/Time Opened' as text, half 'DD/MM/YYYY HH:MM' and half 'MM/DD/YYYY HH:MM'",
     'central_clock': "all opened/closed times shifted -1 hour (US Central exporter)",
     'closed_only': "rows with Status 'Dispatch' dropped",
     'quarter_end_filter': "only tickets opened up to 2026-09-30, export dated 2026-10-15",
+    'missing_last_month': "quarter_end_filter without the rows opened in September 2026 (with DATA_END 2026-09-30: a "
+                          "declared full quarter whose last month is missing)",
     'baseline_spike': "Computer Board x3 during October 2025 only",
     'missing_month': "every row opened in November 2025 dropped (an export with a whole month missing)",
     'removed_2x': "removed machines at 2x the listed rate",
@@ -594,15 +605,16 @@ def _simulate(lam, rows, f, cal, null, spike, seq, tag):
     return parts
 
 
-def _extras(lam, active, f, cal, rng):
-    """Cancelled requests, preventative maintenance and installation tickets (independent of the effects)."""
+def _extras(lam, active, f, cal, rng, pm_share=PM_SHARE):
+    """Cancelled requests, preventative maintenance (pm_share of the unplanned intensity) and installation tickets
+    (independent of the effects)."""
     n = f['n_grid']
     parts = []
     mm, dd = _poisson_events(rng, lam * CANCEL_SHARE)
     parts.append(_part(mm, dd, 'cancelled', 'Miscellaneous', 'Cancelled Request', 'cancelled',
                        _fields(len(mm), rng)))
     w = active * cal['dayf'][None, :] * (~f['tp'][:n])[:, None]
-    mm, dd = _poisson_events(rng, w * (PM_SHARE * lam.sum() / w.sum()))
+    mm, dd = _poisson_events(rng, w * (pm_share * lam.sum() / w.sum()))
     fp = _fields(len(mm), rng)
     cat = np.where(fp['pick_u'] < 0.6, 'Annual', np.where(fp['pick_u'] < 0.85, 'Paid PM', None))
     parts.append(_part(mm, dd, 'pm', 'Preventative Maintenance', cat.astype(object), 'pm', fp))
@@ -829,13 +841,20 @@ def _snapshot_rows(f, acc, eq, date):
 
 
 # ------------------------------------------------------------------------------------------------ build
-def build(out, seed=7, null=False, variant=None, snapshots=1, scale=1.0, split_from=None):
+def build(out, seed=7, null=False, variant=None, snapshots=1, scale=1.0, split_from=None, rename_to=None,
+          pm_share=None):
     """Write the fixture files to `out` and return the truth dict (also written to out/truth.json)."""
     if variant is not None and variant not in VARIANTS:
         raise ValueError(f'unknown variant {variant!r}; choose from {sorted(VARIANTS)}')
     if split_from is not None and variant != 'category_split':
         raise ValueError('split_from applies to the category_split variant only')
+    if rename_to is not None and (variant != 'trouble_code_rename' or not str(rename_to).strip()):
+        raise ValueError('rename_to applies to the trouble_code_rename variant only, and needs text')
     split_from = f'{pd.Timestamp(split_from or SPLIT_FROM):%Y-%m-%d}'
+    rename_to = str(rename_to).strip() if rename_to is not None else RENAMED_PM
+    pm_share = PM_SHARE if pm_share is None else float(pm_share)
+    if not pm_share >= 0:
+        raise ValueError('pm_share must be zero or more')
     snapshots = int(snapshots)
     if snapshots < 1:
         raise ValueError('snapshots must be at least 1')
@@ -870,7 +889,7 @@ def build(out, seed=7, null=False, variant=None, snapshots=1, scale=1.0, split_f
     if variant == 'removed_2x':                 # extra process: removed machines from 1.5x to 2x (all effects)
         parts += _simulate(lam * (REMOVED_MULT_2X / REMOVED_MULT - 1), removed_rows, f, cal, null, False,
                            seq['removed2x'], 'removed_2x')
-    parts += _extras(lam, active, f, cal, rng['extras'])
+    parts += _extras(lam, active, f, cal, rng['extras'], pm_share)
     special, before_machines = _specials(lam, f, cal, rng['special'])
     parts += special
     C = _canonical(parts, f, acc, cal, rng['case'])
@@ -886,8 +905,8 @@ def build(out, seed=7, null=False, variant=None, snapshots=1, scale=1.0, split_f
         gone = (C['opened'] >= np.datetime64('2025-11-01T00:00', 'm')) & (C['opened'] < np.datetime64('2025-12-01T00:00', 'm'))
         info['dropped_rows'] = int(gone.sum())
         C = _select(C, ~gone)
-    if variant == 'quarter_end_filter':
-        keep = C['opened'] < np.datetime64(QUARTER_END[0], 'm')
+    if variant in ('quarter_end_filter', 'missing_last_month'):
+        keep = C['opened'] < np.datetime64(QUARTER_END[0] if variant == 'quarter_end_filter' else LAST_MONTH, 'm')
         info['dropped_rows'] = int((~keep).sum())
         C = _select(C, keep)
         extract = QUARTER_END[1]
@@ -974,8 +993,8 @@ def build(out, seed=7, null=False, variant=None, snapshots=1, scale=1.0, split_f
     rowmult = np.where(f['removed'][:n_grid] & (variant == 'removed_2x'), REMOVED_MULT_2X / REMOVED_MULT, 1.0)
     label = ((1 - MONITORING_SHARE) * np.where(cal['early'], 1 - EARLY_BLANK[2], 1.0)
              * np.where(cal['late'], 1 - OPEN_SHARE, 1.0))     # share of tickets written with their Category
-    if variant == 'quarter_end_filter':
-        label = label * (np.arange(N_DAYS) < _day(QUARTER_END[0]))
+    if variant in ('quarter_end_filter', 'missing_last_month'):
+        label = label * (np.arange(N_DAYS) < _day(QUARTER_END[0] if variant == 'quarter_end_filter' else LAST_MONTH))
 
     def effect(i, rows, drop=None):
         e = np.ones((len(rows), N_DAYS))
@@ -1054,8 +1073,8 @@ def build(out, seed=7, null=False, variant=None, snapshots=1, scale=1.0, split_f
                      'written': ['Deposit Door - Latch', 'Deposit Door - Sensor'], 'rows': int(hit.sum())})
     if variant == 'trouble_code_rename':
         hit = (R['Trouble Code'] == 'Preventative Maintenance') & (opened >= np.datetime64(SPLIT_FROM, 'm'))
-        R['Trouble Code'][hit] = 'Preventive Maintenance'
-        info.update({'from': SPLIT_FROM, 'canonical': 'Preventative Maintenance', 'written': 'Preventive Maintenance',
+        R['Trouble Code'][hit] = rename_to
+        info.update({'from': SPLIT_FROM, 'canonical': 'Preventative Maintenance', 'written': rename_to,
                      'rows': int(hit.sum()),
                      'rows_leaking_into_unplanned': int((hit & (R['Case Record Type'] != 'Install Case')).sum())})
     if variant == 'central_clock':
@@ -1124,7 +1143,8 @@ def build(out, seed=7, null=False, variant=None, snapshots=1, scale=1.0, split_f
               'population_unplanned': pop_unplanned,
               'fleet_rate_per_100_observed': round(100 * pop_unplanned / pop_months, 4),
               'fleet_rate_per_100_expected': round(float(100 * gen_total / pop_months), 4)}
-    truth = {'seed': seed, 'null': bool(null), 'variant': variant, 'scale': scale, 'window': list(WINDOW),
+    truth = {'seed': seed, 'null': bool(null), 'variant': variant, 'scale': scale, 'pm_share': pm_share,
+             'window': list(WINDOW),
              'extract_date': extract, 'snapshots': snap_dates, 'case_file': case_file,
              'equipment_files': equipment_files, 'counts': counts, 'planted': planted}
     if null:
@@ -1167,10 +1187,15 @@ def main(argv=None):
     ap.add_argument('--snapshots', type=int, default=1, help='monthly equipment snapshots ending 2026-11-14')
     ap.add_argument('--scale', type=float, default=1.0, help='multiplies the number of accounts and machines')
     ap.add_argument('--split-from', default=None, help="category_split: first day of the split (default 2026-07-01)")
+    ap.add_argument('--rename-to', default=None,
+                    help="trouble_code_rename: the code written for 'Preventative Maintenance' (default "
+                         f"{RENAMED_PM!r}; 'Scheduled Maintenance' is a rename no spelling rule recognises)")
+    ap.add_argument('--pm-share', type=float, default=None,
+                    help=f'preventative-maintenance tickets as a share of the unplanned intensity (default {PM_SHARE})')
     a = ap.parse_args(argv)
     try:
         build(a.out, seed=a.seed, null=a.null, variant=a.variant, snapshots=a.snapshots, scale=a.scale,
-              split_from=a.split_from)
+              split_from=a.split_from, rename_to=a.rename_to, pm_share=a.pm_share)
     except (FileExistsError, ValueError) as e:
         raise SystemExit(f'make_trend_fixture: {e}')
 

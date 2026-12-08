@@ -3,15 +3,17 @@
 Everything is first written to a private temporary folder outside OUTPUT_DIR (a OneDrive- or SharePoint-synced
 OUTPUT_DIR would otherwise upload files before they are scanned). Only when the privacy scan passes are the files
 copied, in a fixed order with os.replace and retries (Excel and OneDrive lock files), into OUTPUT_DIR/runs/<run_id>/
-with manifest.json last. Then OUTPUT_DIR/latest/ is replaced as a whole: the run is copied to latest.new-<id>/
-beside it and the folders are swapped by renaming, so a locked file leaves latest/ as it was (E30) and latest/ never
-mixes two runs; its manifest.json is copied in last. One run at a time copies into an OUTPUT_DIR (OUTPUT_DIR/
-.publish.lock). A back-run (LATEST_PERIOD) leaves latest/ alone. A failed run writes only
-failed/<stamp>/error.txt (code, stage and exit code; see record_failure). Rerunning the same inputs with the same
-parameters reproduces the same run_id and files.
+with manifest.json last. Then, for a run ready to distribute, OUTPUT_DIR/latest/ is replaced as a whole: the run is
+copied to latest.new-<id>/ beside it and the folders are swapped by renaming, so a locked file leaves latest/ as it
+was (E30) and latest/ never mixes two runs; its manifest.json is copied in last. A run that is not ready to
+distribute (a blocking warning, or no final period) and a back-run (LATEST_PERIOD) leave latest/ alone, so latest/
+keeps the last run that was ready to distribute (back-runs aside). One run at a time copies into an OUTPUT_DIR (an
+OS lock on OUTPUT_DIR/.publish.lock). A failed run writes only failed/<stamp>/error.txt (code, stage and exit code;
+see record_failure). Rerunning the same inputs with the same parameters reproduces the same run_id and files.
 """
 import contextlib
 import datetime as dt
+import errno
 import hashlib
 import json
 import os
@@ -25,6 +27,12 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+
+try:
+    import fcntl                     # POSIX: the publication lock is flock
+except ImportError:                  # Windows: msvcrt.locking
+    fcntl = None
+    import msvcrt
 
 from . import __version__, METHOD_VERSION
 from . import privacy as PRIV
@@ -162,9 +170,8 @@ def _write_csv(df, path):
 RETRY_WAITS = (0.25, 0.5, 1, 2, 4)     # seconds between tries while Excel or OneDrive holds a file or folder
 LOCKED = 'it is probably open in Excel, locked by OneDrive or read-only'
 LOCKED_IN = 'a file in it is probably open in Excel, locked by OneDrive or read-only'
-LOCK_NAME = '.publish.lock'          # one publication at a time per OUTPUT_DIR
+LOCK_NAME = '.publish.lock'          # one publication at a time per OUTPUT_DIR: an OS lock on this file, never deleted
 LOCK_WAIT_SECONDS = 600              # how long a run waits for another run's publication to finish
-LOCK_STALE_SECONDS = 3600            # a lock this old was left by a run that stopped: it is removed
 LOCK_POLL_SECONDS = 0.5
 
 
@@ -218,7 +225,8 @@ def _sha(path):
 
 
 def publish(result, private, P, out=print, staging=None):
-    """Write and publish a run; returns {'run_dir', 'latest_dir', 'files', 'run_id', 'distribution_ready', ...}.
+    """Write and publish a run; returns {'run_dir', 'latest_dir', 'files', 'run_id', 'distribution_ready',
+    'latest_note', ...}: latest_dir is None, and latest_note says why, when the run leaves latest/ alone.
 
     With `staging` (a folder), the run is only staged there, scanned and complete with its manifest, and nothing is
     written to OUTPUT_DIR: the caller publishes it with place_run(). `ipa-trends run --engine notebook` does this, so
@@ -234,15 +242,18 @@ def publish(result, private, P, out=print, staging=None):
         for name, df in tables.items():
             _write_csv(df, stage / f'{name}.csv')
         (stage / 'schema.json').write_text(json.dumps(schema(tables), indent=2), encoding='utf-8')
+        # only a run ready to distribute replaces latest/ (the dashboard feed, and what a flow watches); a back-run
+        # and a run that is not ready go to runs/<run_id>/ only, and latest/ keeps the last ready run
+        ready = distribution_ready(result)
+        latest = ready and P.LATEST_PERIOD is None
+        note = latest_note(latest, ready, run_id)
         texts = []
         report_files = {}
         if P.MAKE_REPORT or P.MAKE_CHARTS:
             from . import report as REP
-            built = REP.build(result, tables, P, stage, run_id)
+            built = REP.build(result, tables, P, stage, run_id, ready=ready)
             texts += built.get('texts', [])
             report_files = built.get('files', {})
-        ready = (result.summary.get('latest_label') is not None
-                 and not any(w.get('blocking') for w in result.warnings))
         manifest = {
             'schema_version': SCHEMA_VERSION, 'run_id': run_id, 'input_key': ikey,
             'generated_at': f'{dt.datetime.now():%Y-%m-%dT%H:%M:%S}', 'package_version': __version__,
@@ -252,7 +263,7 @@ def publish(result, private, P, out=print, staging=None):
             'extracted_at_source': result.facts['extracted_at_source'], 'summary': result.summary,
             'facts': {k: v for k, v in result.facts.items() if k not in ('inputs',)},
             'warnings': result.warnings, 'checks': {'passed': len(result.checks), 'failed': 0},
-            'distribution_ready': bool(ready),
+            'distribution_ready': bool(ready), 'replaces_latest': bool(latest), 'latest_note': note,
             'next_run_after': next_run_after(result.summary, P),
             'environment': _environment()}
         # privacy scan of everything that will be published: only trusted words (the package's own, the request-type
@@ -276,22 +287,36 @@ def publish(result, private, P, out=print, staging=None):
         (stage / 'manifest.json').write_text(json.dumps(manifest, indent=2, default=str), encoding='utf-8')
 
         run_dir = P.output_dir / 'runs' / run_id
-        latest = P.LATEST_PERIOD is None                  # a back-run leaves latest/ alone
         paths = {'run_dir': run_dir, 'latest_dir': P.output_dir / 'latest' if latest else None,
                  'files': [str(p.relative_to(stage)) for p in files] + ['manifest.json'], 'run_id': run_id,
-                 'distribution_ready': bool(ready), **{k: run_dir / v for k, v in report_files.items()}}
+                 'distribution_ready': bool(ready), 'latest_note': note,
+                 **{k: run_dir / v for k, v in report_files.items()}}
         if staging is not None:
             _guard_git(P.output_dir)                      # fail early: place_run checks again
             out(f'Prepared run {run_id}; it is published to {run_dir}' + (' and latest/' if latest else '')
                 + ' once the executed notebook has passed the privacy scan')
             return {**paths, 'staged': stage}
         place_run(stage, P.output_dir, run_id, latest=latest)
-        out(f'Published run {run_id} to {run_dir}' + (' and latest/' if latest else
-                                                      ' (a back-run: latest/ was not changed)'))
+        out(f'Published run {run_id} to {run_dir}' + (' and latest/' if latest else f' ({note})'))
         return paths
     finally:
         if staging is None:
             shutil.rmtree(stage, ignore_errors=True)
+
+
+def distribution_ready(result):
+    """manifest.json's distribution_ready: a final period was compared and no warning blocks distribution."""
+    return result.summary.get('latest_label') is not None and not any(w.get('blocking') for w in result.warnings)
+
+
+def latest_note(latest, ready, run_id):
+    """Why a run leaves latest/ as it was, or None when it replaces latest/ (the manifest, the console and the
+    notebook engine show it). Not being ready to distribute is named first: it matters more than a back-run."""
+    if latest:
+        return None
+    if not ready:
+        return f'not ready to distribute: latest/ was not changed; the files are in runs/{run_id}/'
+    return 'a back-run: latest/ was not changed'
 
 
 def next_run_after(summary, P):
@@ -319,45 +344,71 @@ def place_run(stage, output_dir, run_id, latest=True):
 
 @contextlib.contextmanager
 def _publish_lock(output_dir):
-    """Hold OUTPUT_DIR/.publish.lock while a run is copied in, so publications into one OUTPUT_DIR never overlap
-    (a scheduled run and a manual one, say). The lock file is created exclusively; a run that finds it waits up to
-    LOCK_WAIT_SECONDS, then stops with E30 without writing anything. A lock older than LOCK_STALE_SECONDS was left by
-    a run that stopped without cleaning up, and is removed."""
-    output_dir.mkdir(parents=True, exist_ok=True)
+    """Hold an OS lock on OUTPUT_DIR/.publish.lock while a run is copied in, so publications into one OUTPUT_DIR never
+    overlap (a scheduled run and a manual one, say). A run that finds the lock held tries again every
+    LOCK_POLL_SECONDS for up to LOCK_WAIT_SECONDS, then stops with E30 without writing anything. The OS releases the
+    lock when the run ends, however it ends, so a lock file left behind never blocks a later run, and the file itself
+    is never deleted: two runs that each found a lock file left by a run that stopped could otherwise both delete it,
+    one of them after the other had taken it, and publish at the same time. The lock belongs to the open file, so two
+    runs in one process (two threads) exclude each other too."""
     lock = output_dir / LOCK_NAME
-    deadline = time.monotonic() + LOCK_WAIT_SECONDS
-    while True:
-        try:
-            fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-        except FileExistsError:
-            try:
-                age = time.time() - lock.stat().st_mtime
-            except OSError:
-                continue                                 # released meanwhile: try again
-            if age > LOCK_STALE_SECONDS:
-                with contextlib.suppress(OSError):
-                    lock.unlink()
-                continue
-            if time.monotonic() >= deadline:
-                raise OutputError('E30', f'another run is still publishing to OUTPUT_DIR ({LOCK_NAME} has been there '
-                                         f'for {int(age // 60)} minutes); this run was not published and latest/ was '
-                                         'not changed',
-                                  f'wait for the other run to finish and run again; if no run is going, delete '
-                                  f'OUTPUT_DIR/{LOCK_NAME} first') from None
-            time.sleep(LOCK_POLL_SECONDS)
-            continue
-        except OSError as e:
-            raise OutputError('E30', f'could not create {LOCK_NAME} in OUTPUT_DIR: {_why(e)}. This run was not '
-                                     'published and latest/ was not changed',
-                              'check that OUTPUT_DIR can be written (free space, permissions) and run again') from None
-        with os.fdopen(fd, 'w') as fh:
-            fh.write(f'{os.getpid()} {dt.datetime.now():%Y-%m-%dT%H:%M:%S}\n')
-        break
     try:
-        yield
+        output_dir.mkdir(parents=True, exist_ok=True)
+        fd = _retry(lambda: os.open(lock, os.O_RDWR | os.O_CREAT | getattr(os, 'O_BINARY', 0), 0o600))
+    except OSError as e:
+        raise OutputError('E30', f'could not create {LOCK_NAME} in OUTPUT_DIR: {_why(e)}. This run was not '
+                                 'published and latest/ was not changed',
+                          'check that OUTPUT_DIR can be written (free space, permissions) and run again') from None
+    try:
+        start = time.monotonic()
+        while True:
+            try:
+                if _os_lock(fd):
+                    break
+            except OSError as e:                       # the file system offers no locks (some network shares)
+                raise OutputError('E30', f'could not lock {LOCK_NAME} in OUTPUT_DIR: {_why(e)}. This run was not '
+                                         'published and latest/ was not changed',
+                                  'set OUTPUT_DIR to a folder on a local or network drive that supports file locks, '
+                                  'and run again') from None
+            if time.monotonic() - start >= LOCK_WAIT_SECONDS:
+                raise OutputError('E30', f'another run is still publishing to OUTPUT_DIR: this run waited '
+                                         f'{LOCK_WAIT_SECONDS / 60:g} minutes for its lock ({LOCK_NAME}), so it was '
+                                         'not published and latest/ was not changed',
+                                  'wait for the other run to finish and run again; its lock ends with it, so there is '
+                                  'nothing to delete') from None
+            time.sleep(LOCK_POLL_SECONDS)
+        try:
+            yield
+        finally:
+            with contextlib.suppress(OSError):
+                _os_unlock(fd)
     finally:
-        with contextlib.suppress(OSError):
-            lock.unlink()
+        os.close(fd)
+
+
+def _os_lock(fd):
+    """Take the OS lock on the open file `fd` without waiting: True when taken, False when another open file holds it
+    (in this process or another). POSIX: flock, on the whole file; Windows: msvcrt.locking, on its first byte. Raises
+    OSError when the file system cannot lock at all."""
+    try:
+        if fcntl is not None:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        else:
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+    except OSError as e:
+        if isinstance(e, (BlockingIOError, PermissionError)) or e.errno in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+            return False                               # held: POSIX says EWOULDBLOCK, Windows EACCES
+        raise
+    return True
+
+
+def _os_unlock(fd):
+    if fcntl is not None:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    else:
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
 
 
 def _place(stage, target, label):

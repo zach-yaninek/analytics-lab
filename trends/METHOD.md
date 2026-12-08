@@ -15,7 +15,7 @@ and model (others are available). Request groups are rated in every breakdown, C
 
 | Term | Definition | Source in the analysis IPA saw |
 |---|---|---|
-| Unplanned ticket | Every case except planned work (Trouble Code *Preventative Maintenance* or *Installation*, or record type *Install Case*), cancelled requests and duplicate cases. No Trouble Found and monitoring tickets stay in. | Zac's `service_cases` view (`verification/common.py: CASE_VIEWS`), copied verbatim |
+| Unplanned ticket | Every case except planned work (Trouble Code *Preventative Maintenance* or *Installation*, or record type *Install Case*), cancelled requests and duplicate cases. No Trouble Found and monitoring tickets stay in. Before the view runs, a planned-work code written another way (*Preventive Maintenance*, or a different case, spacing or punctuation) is read as that code (W28), and `TROUBLE_CODE_ALIASES` maps any other renamed code | Zac's `service_cases` view (`verification/common.py: CASE_VIEWS`), copied verbatim |
 | Installed machine-month | One machine on IPA's equipment list for 30.4375 days (365.25 / 12) | `verification/fleet_exposure.py: machine_frame`, F2 |
 | Population | Machines on the equipment list(s), except those on a third-party service plan (*Vogeltronix*, whose service does not reach the case export) and, by default, those with no install date | fleet_exposure F1 |
 | Ticket's machine | The ticket's serial matched exactly (after trimming) to the equipment list; tickets on serials that are not listed drop out with their unknown exposure | fleet_exposure F1 |
@@ -172,6 +172,16 @@ correction runs over every tested cohort × issue cell, and the call-out's q-val
 tested when at least 10 tickets are expected, they come from at least 2 accounts, and, for issue-level rows, at least
 half of the window's periods have complete Category labels. 'Lower' is the mirror image (0.67× and 0.8×).
 
+The taxonomy gate of §6 holds back the same cohort rows as time-trend cells ('possible taxonomy change'), and also a
+Category whose fleet series starts or stops within the history: no ticket in the history before the window, or none
+in the window, where at least 10 were expected at its rate over the whole history. The same-age ratio spans that
+history, so a renamed Category's newest cohort would be compared with machines that lived under the old name: on the
+synthetic null fixture at five times its size, a rename in 2026 Q3 called out 2026 installs at 17.5× the same age.
+A Category that starts within the history but before the window (a split a year earlier) is still tested: its crude
+ratios, inside the window, are unaffected, so no call-out follows from the split alone, but its same-age ratio
+compares the newest cohorts with machines whose early periods had no such Category and reads high (3.7× for 2025
+installs on the null fixture). Mapping the new names to the old one in `CATEGORY_ALIASES` keeps the series whole.
+
 A cohort row that was not tested gives only its rate and the reason. A call-out's `basis` names the comparisons it
 passed and, when the same-age check did not apply, why ('the same-age check needs 24 months of final history (12
 available)'). A tested cohort at least 1.5× (or at most 0.67×) the rest of the fleet that does not stand out carries
@@ -307,6 +317,12 @@ tested, and their sentences give no ratio.
     new name mapped to the old one, keeps the series instead. A genuine jump of a rare Category, from under 1% to
     over 5% of its Trouble Code's tickets, is held back the same way; its group's total is still tested.
 
+    When unmapped combinations exceed 5% of **all** the latest period's unplanned tickets, no all-ticket cell is
+    tested either, and W04 blocks distribution: the run cannot tell a renamed or split Category from a renamed
+    planned-work code, which would count planned work as unplanned tickets (with planned work as common as
+    unplanned tickets, a renamed code doubled the fleet rate on the synthetic fixture). `TROUBLE_CODE_ALIASES` maps
+    a renamed Trouble Code to the old one.
+
 **One Benjamini–Hochberg correction** runs over every tested cell in the run.
 
 **Statuses**
@@ -343,12 +359,17 @@ Warnings are written to `manifest.json` and shown in the report. **Blocking** wa
 `distribution_ready = false`, because the numbers may be wrong:
 
 - W03: a month inside the export's window with under 20% of the usual case rows, or none (every month of the
-  window counts, months without rows included);
+  window counts, months without rows included, and the first or last month when the window covers it whole:
+  `DATA_START` on its first day, `DATA_END` on its last; a partly covered edge month is not judged);
+- W04, when unmapped combinations exceed `MAX_UNMAPPED_SHARE` of the latest period's unplanned tickets (§6);
 - W09: 10 or more tickets with an unknown record type;
 - W26: none of the tickets opened in the 14 days before the export date is still open (an export filtered to closed
   cases). Every case row counts, whatever `DATA_END` says, and with fewer than 30 such tickets nothing is judged.
 
 `README.md` lists every code with its fix.
+
+A run that is not ready to distribute (a blocking warning, or no final period) is published to `runs/<run_id>/`
+only, as a back-run is: `latest/`, which the dashboard reads, keeps the last run that was ready to distribute.
 
 ## 8. What the numbers do not show
 
@@ -377,7 +398,9 @@ Warnings are written to `manifest.json` and shown in the report. **Blocking** wa
 - rates by age band (`ag_band_rates.csv`);
 - the two halves;
 - monthly ticket and unlisted counts;
-- the definitions' fingerprints (request-type hash, 138 monitoring templates, 0 unmapped tickets);
+- the definitions' fingerprints (request-type hash, 138 monitoring templates, 0 unmapped tickets, and 0 tickets
+  with a planned-work code written another way: such tickets (W28) count as planned work here, but the original
+  analysis read codes as written and counted them as unplanned);
 - the install-cohort and install-year rates on the 15 support models (`ag_install_pooled.csv`).
 
 Counts must match exactly. Machine-months, rates and the compared intervals (the age-band, family and model rates,
@@ -399,13 +422,20 @@ only; its summary line names the targets whose intervals were compared (R2, R3).
   window;
 - a null fixture for false alarms;
 - publishing: byte-identical reruns; a planted leak that must stop publication and be recorded in `failed/`; a file
-  locked in `latest/` that must leave `latest/` whole (E30);
+  locked in `latest/` that must leave `latest/` whole (E30); an export with a month missing, not ready to distribute,
+  that must leave `latest/` alone; two runs that find a lock file left by a run that stopped, which must publish one
+  at a time;
 - the privacy scan's trusted words: a city typed into the Model column must stop publication, a city named like a
-  package word must not, and `PRIVACY_ALLOW` must let a genuine collision through;
+  package word must not, and `PRIVACY_ALLOW` must let a genuine collision through; a three-letter account name typed
+  into the title, or a numeric one in a model label, must stop publication;
 - export-drift variants: title rows, a renamed header, a split Category (also with its new names in
-  `REQUEST_TYPES_LOCAL`, which must flag nothing on the old or new names), a renamed Trouble Code, a duplicate case,
-  dates stored as text, mixed date formats, a Central-time export, a closed-only export, a report filtered to the
-  quarter end, a one-month spike, removed machines and blank fields;
+  `REQUEST_TYPES_LOCAL`, which must flag nothing on the old or new names, and on the null fixture, also split a year
+  earlier, which must hold back their cohort rows and call out no cohort), a renamed Trouble Code ('Preventive
+  Maintenance' must count as planned work; 'Scheduled Maintenance', with planned work as common as unplanned
+  tickets, must block distribution and hold back every all-ticket test until `TROUBLE_CODE_ALIASES` maps it), a
+  duplicate case, dates stored as text, mixed date formats, a Central-time export, a closed-only export, a report
+  filtered to the quarter end (also with its last month missing, which `DATA_END` at the quarter end must catch), a
+  one-month spike, removed machines and blank fields;
 - the notebook run headless: the run is published only after the executed notebook's scan, the notebook is filed
   under its own run (a back-run leaves `latest/` alone), and input errors give exit 2 and a failure record with
   either engine.
@@ -420,7 +450,10 @@ publishes: every table, the manifest, chart text, the report and the email text.
 notebook` the executed notebook's outputs are scanned too, before the run is published; a notebook saved from
 Jupyter or written by papermill is not scanned. Names are compared as normalised word sequences, digit identifiers as
 whole cells and as tokens of four or more digits, after generated formats (period labels, years, hashes, run ids) are
-masked. A hit stops publication (P01), and only field names and counts are reported.
+masked. A hit stops publication (P01), and only field names and counts are reported. Every account name counts,
+whatever its length: one made only of digits is compared as a digit identifier, any other as whole words. Cities,
+locations and notes count from four characters and when they are not only digits, so short words do not collide with
+ordinary text. `[no account]`, the package's label for machines listed without an Account Name, is not a name.
 
 A one-word real string (a city, a location or a credentialing note) that equals a trusted word is not counted on its
 own, wherever it appears. Trusted words are the words the package writes itself (which make up the generated period
@@ -430,7 +463,10 @@ families, Categories outside the reference) never exempt anything, so a city typ
 publication. For a genuine collision (a Location 'Remote' and the model LVD-Remote-2.0), the word can be listed in
 `PRIVACY_ALLOW`. An account name or an identifier (a serial or case number, letters included) counts even when it
 is listed, and an entry without letters (a zip code, a numeric serial) is refused (E22). The executed notebook that
-`--engine notebook` files leaves out the parameter values (both parameter cells and papermill's metadata), and its
-scan reads everything the copy keeps: every cell's source, every output (tracebacks included) and the metadata other
-than the kernel's description. The notebook's own wording lives in the package (`notebook_text.py`), so it is
-trusted like every other string the package writes.
+`--engine notebook` files leaves out the parameter values (both parameter cells and papermill's metadata) and
+everything the scan cannot read, as an image can show a name that no text holds (an SVG can draw its words as
+shapes): images (SVG included), cell attachments, `data:` URIs, PDFs, JavaScript and widget views, an output that
+loses one showing a short note instead. Its scan reads everything the copy keeps: every cell's source, every output
+(tracebacks and output metadata included) and the metadata other than the kernel's description; should a notebook
+still hold SVG or attachments, their text is read too. The notebook's own wording lives in the package
+(`notebook_text.py`), so it is trusted like every other string the package writes.

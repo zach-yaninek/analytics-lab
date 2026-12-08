@@ -38,6 +38,7 @@ DEFAULTS = {
     'DATA_END': None,
     'COLUMN_ALIASES': {},
     'CATEGORY_ALIASES': {},
+    'TROUBLE_CODE_ALIASES': {},
     'REQUEST_TYPES_LOCAL': None,
     'UNMAPPED_POLICY': 'separate',
     'CASE_CLOCK_TZ': 'America/New_York',
@@ -103,6 +104,8 @@ COMMENTS = {
     'COLUMN_ALIASES': "{'renamed header': 'expected header'} if IPA renames a column",
     'CATEGORY_ALIASES': "{'new Category name': 'old Category name'}: for a renamed or split Category, so its series "
                         "and tests continue",
+    'TROUBLE_CODE_ALIASES': "{'new Trouble Code': 'old Trouble Code'}: for a renamed Trouble Code, so it is classified "
+                            "as before (planned work included)",
     'REQUEST_TYPES_LOCAL': 'CSV adding genuinely new Trouble Code x Category combinations to the request groups (not '
                            'for a renamed or split Category)',
     'UNMAPPED_POLICY': "'separate': unmapped combinations form their own, never-tested group",
@@ -125,7 +128,8 @@ COMMENTS = {
     'MAX_OPEN_SHARE': 'a period with more of its tickets still open stays provisional',
     'MAX_BLANK_CATEGORY_SHARE': 'above this share of blank Categories (or twice the typical share), issue-level '
                                 'comparisons skip the period',
-    'MAX_UNMAPPED_SHARE': 'above this share of unmapped tickets, affected groups are not tested',
+    'MAX_UNMAPPED_SHARE': 'above this share of unmapped tickets, affected groups are not tested; above it in the whole '
+                          'latest period, no all-ticket test either (W04 then blocks distribution)',
     'STRATIFY_BY': "breakdowns: 'install_cohort', 'family', 'model', 'age_group', 'service_status', ...",
     'CATEGORY_DIMS': 'breakdowns that also get Category-level rates',
     'INSTALL_COHORT_WIDTH': "width of install cohorts: '1 year', '6 months', 'quarterly'...",
@@ -354,7 +358,8 @@ def _make_charts(v):
 SPEC = {
     'CASE_EXPORTS': _paths, 'CASE_SHEET': _text(), 'EQUIPMENT_LISTS': _paths, 'EQUIPMENT_SHEET': _text(),
     'EQUIPMENT_LIST_DATES': _mapping, 'EXTRACTED_AT': _date, 'DATA_START': _date, 'DATA_END': _date,
-    'COLUMN_ALIASES': _mapping, 'CATEGORY_ALIASES': _mapping, 'REQUEST_TYPES_LOCAL': _text(allow_none=True),
+    'COLUMN_ALIASES': _mapping, 'CATEGORY_ALIASES': _mapping, 'TROUBLE_CODE_ALIASES': _mapping,
+    'REQUEST_TYPES_LOCAL': _text(allow_none=True),
     'UNMAPPED_POLICY': _choice('separate', 'fallback'), 'CASE_CLOCK_TZ': _tz, 'DATE_FORMAT': _date_format,
     'BASE_DIR': _text(allow_none=True), 'OUTPUT_DIR': _text(),
     'RERUN_FREQUENCY': _frequency('RERUN_FREQUENCY', 24), 'YEAR_START_MONTH': _number(1, 12, integer=True),

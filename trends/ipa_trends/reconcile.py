@@ -245,6 +245,10 @@ def compare(ref, runs):
         t.add('R7 definitions', 'unmapped tickets', d['unmapped_tickets'], tf['unmapped_tickets'], 'count')
         t.add('R7 definitions', 'monitoring templates (all rows)', d['monitoring_all_rows'], tf['monitoring_all_rows'],
               'count')
+        # the original analysis read Trouble Codes as written: a planned-work code written another way (W28), which
+        # this package counts as planned work, would move R1's ticket count, and this row says by how much
+        t.add('R7 definitions', 'planned-work codes written another way (W28)', 0, tf.get('planned_codes_respelt', 0),
+              'count')
     for unit, run_name in (('cohort', 'cohorts'), ('year', 'years')):
         rr = runs.get(run_name)
         if rr is None or 'install_pooled' not in ref:

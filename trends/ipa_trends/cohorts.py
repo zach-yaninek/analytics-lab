@@ -28,7 +28,10 @@ is 'oldest' and 'Unknown' is 'undated': both are shown but never called out.
 The cohorts in between are 'interior'. When no cohort after the oldest is testable for an issue, the newest dated
 cohort is 'newest' and none is 'too_new'.
 
-A cohort 'stands out' (higher) when at least MIN_EXPECTED tickets are expected, the window's labels are complete, and:
+A cohort row is held back, as the time-trend cells are, when the taxonomy may have changed: the comparison's taxonomy
+gate, and a Category whose fleet series starts or stops within the history, which the same-age ratio spans
+(taxonomy_reasons, broken_series). A cohort 'stands out' (higher) when at least MIN_EXPECTED tickets are expected,
+the window's labels are complete, and:
 
   - an interior cohort is at least 1 + MIN_CONTRAST times the rest of the fleet and at least 1 + MIN_CONTRAST / 2
     times both the newer and the older installs: a peak in the install-date profile. A peak rules out an age effect
@@ -204,6 +207,53 @@ def call_rule(c, min_contrast, same_age_check):
     return up, down, p_call, age_like
 
 
+def broken_series(mp, hist, win, keys, min_expected):
+    """Issue keys whose fleet series starts or stops inside the final history: no fleet ticket in the history periods
+    before the window although at least `min_expected` were expected there at the issue's rate over the whole
+    history, or none in the window although at least `min_expected` were expected there. A split or renamed
+    Category does this (its new names start, the old name stops), and the same-age ratio, which spans the whole
+    history, would then compare cohorts that lived at different times under different names."""
+    in_win = set(win)
+    win = [p for p in hist if p in in_win]
+    before = [p for p in hist if win and p < win[0]]
+    if not keys or not before:
+        return []
+    per = mp[mp.period_pos.isin(hist)].groupby('period_pos')[list(keys) + ['months']].sum()
+    per = per.reindex(hist, fill_value=0)
+    with np.errstate(invalid='ignore', divide='ignore'):
+        rate = per[list(keys)].sum(0) / per.months.sum()
+    t_before, t_win = per.loc[before, list(keys)].sum(0), per.loc[win, list(keys)].sum(0)
+    broken = (((t_before == 0) & (rate * per.months[before].sum() >= min_expected))
+              | ((t_win == 0) & (rate * per.months[win].sum() >= min_expected)))
+    return [k for k in keys if bool(broken[k])]
+
+
+def taxonomy_reasons(c, taxonomy, broken=()):
+    """Why the taxonomy gate holds back each cohort row ('' where it does not), as the comparison holds back its
+    cells: every level of taxonomy_blocked_groups (unmapped combinations), the Category level of
+    taxonomy_blocked_category_groups (new Categories, or one that appeared or disappeared: taxonomy_moved_groups),
+    the all-ticket rows when all_tickets_held_back gives a reason, and the Categories in `broken` (broken_series).
+
+    c: rows with issue_key, issue_level and issue_group; taxonomy: the comparison's info (or None)."""
+    tax = taxonomy or {}
+    moved = set(tax.get('taxonomy_moved_groups') or [])
+    new_cats = set(tax.get('taxonomy_blocked_category_groups') or []) - moved
+    held_all = tax.get('all_tickets_held_back') or ''
+    cat = c.issue_level == 'category'
+    rules = [(c.issue_group.isin(set(tax.get('taxonomy_blocked_groups') or [])) & (c.issue_level != 'all'),
+              'possible taxonomy change (unmapped Categories)'),
+             (c.issue_group.isin(new_cats) & cat, 'possible taxonomy change (new Categories in this group)'),
+             (c.issue_group.isin(moved) & cat, 'possible taxonomy change (a Category in this group appeared or '
+                                               'disappeared)'),
+             (c.issue_key.isin(list(broken)), 'possible taxonomy change (this Category starts or stops within the '
+                                              'history)'),
+             ((c.issue_level == 'all') & bool(held_all), held_all)]
+    out = pd.Series('', index=c.index, dtype=object)
+    for mask, why in rules:
+        out[(out == '') & mask] = why
+    return out
+
+
 def window_machines(mp, positions, keys):
     """Per-machine totals over the window (so machine counts are machines, not machine-periods)."""
     sub = mp[mp.period_pos.isin(positions)]
@@ -311,8 +361,13 @@ def _chunk_rows(ctx, cohorts, order, bands, kk, win, hist, set_name):
     return rows
 
 
-def contrasts(ctx, latest_pos, months=None):
-    """Cohort profile and contrasts for the window ending with `latest_pos`. Returns (DataFrame, info)."""
+def contrasts(ctx, latest_pos, months=None, taxonomy=None):
+    """Cohort profile and contrasts for the window ending with `latest_pos`. Returns (DataFrame, info).
+
+    taxonomy: the comparison's info (compare.comparison). Its taxonomy gate holds back cohort rows as it holds back
+    the time-trend cells: every level of taxonomy_blocked_groups, the Category level of
+    taxonomy_blocked_category_groups, and the all-ticket rows when all_tickets_held_back gives a reason. A Category
+    whose fleet series starts or stops within the history (broken_series) is held back too."""
     P, grid, mp = ctx.params, ctx.grid, ctx.mp
     months = months or P.CONTRAST_MONTHS
     win_all = contrast_window(grid, latest_pos, months)
@@ -355,6 +410,10 @@ def contrasts(ctx, latest_pos, months=None):
                    set(pop.loc[pop.install_date >= grid.period_start[w[0]], 'install_cohort'].astype(str)))
                for s, (w, _) in sets.items()}
 
+    # the taxonomy gate: the comparison's groups, and Categories whose series starts or stops within the history
+    broken = broken_series(mp, hist_lab, win_lab, [k for k in keys if level_of[k] == 'category'], P.MIN_EXPECTED)
+    held = taxonomy_reasons(c, taxonomy, broken)
+
     reason = pd.Series('', index=c.index, dtype=object)
 
     def block(mask, why):
@@ -364,6 +423,7 @@ def contrasts(ctx, latest_pos, months=None):
     block(c.issue.isin((FU.NO_CAT, UNMAPPED)), 'not an issue (no Category / unmapped)')
     block((c.window_set == 'labels') & (c.window_periods < max(1, len(win_all) // 2)),
           'Category labels incomplete in too many window periods')
+    block(held != '', held)
     block((c.position == 'too_new') & pd.Series([k in filling[s] for k, s in zip(c.install_cohort, c.window_set)],
                                                 index=c.index),
           c.expected_crude.map(lambda e: f'too new: still filling up ({np.floor(e * 10 + 1e-9) / 10:.1f} expected '
@@ -440,7 +500,8 @@ def contrasts(ctx, latest_pos, months=None):
     info = {'window': [grid.label[p] for p in win_all], 'window_label': labels['all'],
             'window_label_issue_level': labels['labels'],
             'window_positions': win_all, 'window_label_positions': win_lab, 'history_periods': len(hist_all),
-            'history_months': span, 'same_age_check_interior': long_history}
+            'history_months': span, 'same_age_check_interior': long_history,
+            'taxonomy_broken_series': [k.split('|', 1)[1].replace('|', ' / ') for k in broken]}
     return c, info
 
 

@@ -74,6 +74,42 @@ Fixes from the reconciliation on the original files and its review:
 - **Executed notebook:** its scan reads every cell, output and metadata value the filed copy keeps, and the copy
   drops papermill's metadata (which repeats the parameter values).
 
+Fixes from the second pull-request review:
+- **Renamed planned-work codes:** a planned-work Trouble Code written another way ('Preventive Maintenance' for
+  'Preventative Maintenance', or another case, spacing or punctuation) is read as that code before the copied views
+  run, and W28 counts the rows. Before, such tickets counted as unplanned: with planned work as common as unplanned
+  tickets, the fleet ratio went from 1.08 to 2.06, a false flag in a run marked ready to distribute. New parameter
+  `TROUBLE_CODE_ALIASES` maps any other renamed code. When unmapped combinations exceed `MAX_UNMAPPED_SHARE` of the
+  latest period's unplanned tickets, W04 is blocking and no all-ticket change or cohort difference is tested.
+  Reconciliation item R7 counts W28's tickets, which must be 0 for the original files (the original analysis read
+  codes as written).
+- **Edge months (W03):** the first or last month of the window is checked when the window covers it whole
+  (`DATA_START` on its first day, `DATA_END` on its last). Before, both were skipped, so a declared full quarter
+  without its last month went out final, with a false fall of about 30%.
+- **Cohort taxonomy gate:** cohort comparisons are held back where the time-trend taxonomy gate holds back its
+  tests, and for a Category whose fleet series starts or stops within the history. Before, a renamed Category called
+  out 2026 installs at 17.5 times machines of the same age.
+- **Runs not ready to distribute** (a blocking warning, such as a missing month, or no final period) are published
+  to `runs/<run_id>/` only, and `latest/`, which the dashboard and a Power Automate flow read, keeps the last ready
+  run; before, such a run replaced `latest/rates_final.csv`. The manifest (`replaces_latest`, `latest_note`), the
+  console, the notebook and the email say so. `--only-if-new` compares with `latest/`, so such a run runs again.
+- **Account names in the privacy scan:** every account name counts, whatever its length (a three-letter name typed
+  into the title was published), and one made only of digits is compared as a number. `[no account]`, the label for
+  machines listed without an Account Name, is not taken for a name (such a list always stopped with P01).
+- **Publication lock:** an operating-system lock on `.publish.lock`, released when the run ends, replaces a lock file
+  that was deleted once it looked stale: two runs that found an old one could both delete it and publish at the same
+  time. The file is never deleted.
+- **Images in the executed notebook:** the copy `--engine notebook` files keeps only what its privacy scan reads.
+  Cell attachments, images (SVG included), PDFs, JavaScript, widget views and their saved state, `data:` URIs and
+  inline SVG drawings are left out, each output that loses one showing a short note; the run's charts are in its
+  `charts/` folder. Before, an account name shown in a Markdown attachment or an SVG output was published with no
+  scan hit. The scan also reads SVG text, attachments and output metadata, should a notebook still hold them.
+- **`--only-if-new` with `--engine notebook`** compares the parameters the notebook will run with: its parameters
+  cell, overlaid with the parameter file and `--set`. Before, it compared the command line's parameters only, so
+  after a quarterly run, a cell edited to monthly was skipped and the quarterly result kept. A cell whose values
+  cannot be read without running it (a value that is not a literal, a parameter set in another cell) is never
+  skipped.
+
 Other changes:
 - **Failure handling:** a run that stops leaves `OUTPUT_DIR/failed/<stamp>/error.txt` (code, stage, exit code),
   except inside a git repository that does not ignore `OUTPUT_DIR`; exit codes follow the error class (1 C01/P01,

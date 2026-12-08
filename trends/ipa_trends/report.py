@@ -68,10 +68,12 @@ class Chart:
 
 
 # ================================================================================================ entry point
-def build(result, tables, P, stage_dir, run_id):
-    """Write charts/*.png, report.html, report.pdf and the email text into stage_dir; return what was written."""
+def build(result, tables, P, stage_dir, run_id, ready=True):
+    """Write charts/*.png, report.html, report.pdf and the email text into stage_dir; return what was written.
+    ready=False (not ready to distribute): the run leaves latest/ alone, and the email says so."""
     stage = Path(stage_dir)
     R = _Run(result, tables, P, run_id)
+    R.ready = ready
     S = STYLE.load() if P.MAKE_CHARTS in ('auto', True) else None
     if P.MAKE_CHARTS is False:
         R.no_charts = 'charts are switched off (MAKE_CHARTS = False)'
@@ -2137,8 +2139,9 @@ def _email_lines(R, pdf):
     if R.no_charts:
         notes.append(f'no charts or PDF, because {R.no_charts}')
     out.append(('p', 'Data notes: ' + ('; '.join(notes) if notes else 'none') + '.'))
-    tables = ('runs/' + str(R.run_id) + '/rates_final.csv (a back-run: latest/ was not changed)'
-              if getattr(P, 'LATEST_PERIOD', None) else 'latest/rates_final.csv')
+    kept = ('not ready to distribute' if not getattr(R, 'ready', True) else      # as publish.latest_note
+            'a back-run' if getattr(P, 'LATEST_PERIOD', None) else None)
+    tables = f'runs/{R.run_id}/rates_final.csv ({kept}: latest/ was not changed)' if kept else 'latest/rates_final.csv'
     out.append(('p', (f'Full report attached ({FILES["report_pdf"] if pdf else FILES["report_html"]}). '
                       f'Dashboard tables: {tables}')))
     while len(out) > MAX_EMAIL_LINES:          # drop the optional watch line, then the last items

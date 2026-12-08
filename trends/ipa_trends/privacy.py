@@ -4,8 +4,11 @@ Real strings (ticket and list account names, serials, case numbers, and the equi
 phone, location and credentialing columns) are collected in memory during the run and compared with every output:
 tables, the manifest, chart text, the report, the email text and an executed notebook. Text names are compared as
 normalised word n-grams, digit identifiers as whole cells and as 4+-digit tokens, with the copied
-fleet_exposure.text_leaks. Generated formats (period labels, years, hexadecimal hashes, run ids) are masked first
-so they cannot collide with a real number. A hit stops publication; only field names and counts are reported.
+fleet_exposure.text_leaks. Every account name counts, however short (a fully numeric one as a digit identifier);
+other text (cities, locations, notes, serials with letters) counts from four characters and when it is not only
+digits, so short words do not collide with ordinary text. Generated formats (period labels, years, hexadecimal
+hashes, run ids) are masked first so they cannot collide with a real number. A hit stops publication; only field
+names and counts are reported.
 
 A one-word real string that is also a trusted word (one the package writes itself, or a request-type label) is not
 counted on its own. Trusted words never come from the data: models, families, Categories and trouble codes outside
@@ -21,6 +24,7 @@ import numpy as np
 import pandas as pd
 
 from .definitions import fleet_exposure_copy as FX
+from .inputs import NO_ACCOUNT
 
 PACKAGE_DIR = Path(__file__).resolve().parent
 REQUEST_TYPES = PACKAGE_DIR / 'definitions' / 'request_types_v0.csv'
@@ -31,16 +35,25 @@ GENERATED = [HEX, YEAR, re.compile(r'\b\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\b'), 
 
 
 def real_sets(names, ids, cases, private):
-    """followups.real_sets for the run's own inputs: {'text', 'digit', 'max_words', 'accounts'} (never written).
-    `names` are account names; private['text'] adds the equipment list's address, city, location and notes."""
-    accounts = {FX.norm(n) for n in names if n}
-    names = {str(n) for n in names if n} | set(private.get('text', set()))
+    """followups.real_sets for the run's own inputs: {'text', 'digit', 'max_words', 'accounts', 'ids'} (never
+    written). `names` are account names; private['text'] adds the equipment list's address, city, location and notes.
+
+    Every account name counts, whatever its length: a fully numeric one is a digit identifier (whole cells, and tokens
+    of four or more digits), any other one a text name matched on whole normalised words (so 'Abc' matches the word
+    abc only). The other strings keep the filters that stop short words and plain numbers colliding with ordinary
+    text: four characters or more, not only digits. The package's own label for a blank Account Name ('[no account]')
+    is not a name."""
+    names = {str(n).strip() for n in names if pd.notna(n) and n and str(n) != NO_ACCOUNT} - {''}
+    numeric = {n for n in names if n.isdigit()}
+    accounts = {a for a in map(FX.norm, names - numeric) if a}
     ids = {str(i) for i in ids if i} | {str(c) for c in cases if c} | set(private.get('digit', set()))
     serials = {n for n in map(FX.norm, {i for i in ids if not i.isdigit()}) if len(n) >= 4 and not n.isdigit()}
-    text = {n for n in map(FX.norm, names) if len(n) >= 4 and not n.isdigit()} | serials
-    digit = {i for i in ids if i.isdigit()} | {re.sub(r'\D', '', i) for i in ids if len(re.sub(r'\D', '', i)) >= 7}
+    others = {n for n in map(FX.norm, set(private.get('text', set()))) if len(n) >= 4 and not n.isdigit()}
+    text = accounts | others | serials
+    digit = numeric | {i for i in ids if i.isdigit()} | {re.sub(r'\D', '', i) for i in ids
+                                                         if len(re.sub(r'\D', '', i)) >= 7}
     return {'text': text, 'digit': digit, 'max_words': max((len(t.split()) for t in text), default=1),
-            'accounts': accounts, 'ids': serials}
+            'accounts': accounts | numeric, 'ids': serials}
 
 
 @functools.lru_cache(maxsize=1)

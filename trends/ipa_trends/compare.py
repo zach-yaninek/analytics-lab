@@ -17,7 +17,8 @@ A cell is tested only when the latest period is final, the baseline has at least
 the baseline has >= 20 tickets from >= 10 accounts, the issue is a real issue (not 'Not categorised' or
 'Unmapped'), and the data-quality gates pass for both L and B: Category labels complete enough, and no taxonomy
 change (unmapped Trouble Code x Category combinations in L, or a Category that appeared or vanished between B and
-L: see taxonomy_blocked). One Benjamini-Hochberg correction runs over every tested cell in the run.
+L: see taxonomy_blocked; all-ticket cells also need unmapped combinations to stay within MAX_UNMAPPED_SHARE of L's
+unplanned tickets: see unmapped_guard). One Benjamini-Hochberg correction runs over every tested cell in the run.
 
   higher / lower          q < Q_CUT and |ratio - 1| >= MIN_CHANGE; an increase must also survive putting back the
                           tickets on machines missing from the equipment list (survivorship check), else it is a
@@ -170,6 +171,21 @@ def taxonomy_blocked(t, grid, latest_pos, code_groups, max_share, base_pos=(), c
     return all_levels, category_only - all_levels, moved - all_levels - category_only, facts
 
 
+def unmapped_guard(unplanned, grid, pos, max_share, noun='period'):
+    """The share of period `pos`'s unplanned tickets (every serial, as data_quality.csv counts them) whose Trouble
+    Code x Category is missing from the reference. Above max_share the taxonomy may have changed in a way the run
+    cannot place: a renamed planned-work code, say, would count planned work as unplanned tickets, so no all-ticket
+    test is safe. Returns (unmapped tickets, unplanned tickets, the reason the all-ticket tests are held back or
+    '')."""
+    u = unplanned[ticket_periods(unplanned, grid) == pos]
+    n_um, n_up = int(u.unmapped.sum()), len(u)
+    share = n_um / n_up if n_up else 0.0
+    pct = f'{100 * share:.1f}%' if share < 0.1 else f'{100 * share:.0f}%'
+    why = (f"possible taxonomy change: {pct} of the latest {noun}'s unplanned tickets have a Trouble Code x Category "
+           'missing from the reference')
+    return n_um, n_up, why if share > max_share else ''
+
+
 def comparison(ctx, latest_pos, tau2=None):
     """One row per cell for latest period `latest_pos`. ctx carries the run's frames (see engine.Context).
     Returns (DataFrame, info dict). tau2: {'head': x, 'category': y}; estimated here when None."""
@@ -253,6 +269,8 @@ def comparison(ctx, latest_pos, tau2=None):
     # eligibility
     blocked, blocked_cat, blocked_moved, tax = taxonomy_blocked(ctx.t, grid, latest_pos, ctx.code_groups,
                                                                 P.MAX_UNMAPPED_SHARE, base_lab, c, P.MIN_EXPECTED)
+    n_um, n_up, held_all = unmapped_guard(getattr(ctx, 'unplanned_window', ctx.t), grid, latest_pos,
+                                          P.MAX_UNMAPPED_SHARE, ctx.cadence.noun)
     reason = pd.Series('', index=c.index, dtype=object)
 
     def block(mask, why):
@@ -269,6 +287,7 @@ def comparison(ctx, latest_pos, tau2=None):
           'possible taxonomy change (new Categories in this group)')
     block(c.issue_group.isin(blocked_moved) & (c.issue_level == 'category'),
           'possible taxonomy change (a Category in this group appeared or disappeared)')
+    block((c.issue_level == 'all') & bool(held_all), held_all)
     block(c.expected_latest.fillna(0) < P.MIN_EXPECTED, f'fewer than {P.MIN_EXPECTED:g} tickets expected')
     block(c.tickets_baseline < P.MIN_BASELINE_TICKETS, f'fewer than {P.MIN_BASELINE_TICKETS:g} baseline tickets')
     block(c.accounts_with_tickets_baseline < P.MIN_ACCOUNTS,
@@ -330,7 +349,8 @@ def comparison(ctx, latest_pos, tau2=None):
             'tau2_facts': tau_facts, 'taxonomy_blocked_groups': sorted(blocked),
             'taxonomy_blocked_category_groups': sorted(blocked_cat | blocked_moved),
             'taxonomy_moved_groups': sorted(set(blocked_moved) - set(blocked)),
-            'taxonomy_appeared': tax['appeared'], 'taxonomy_vanished': tax['vanished']}
+            'taxonomy_appeared': tax['appeared'], 'taxonomy_vanished': tax['vanished'],
+            'unmapped_tickets_latest': n_um, 'unplanned_tickets_latest': n_up, 'all_tickets_held_back': held_all}
     return c, info
 
 

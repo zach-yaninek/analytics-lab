@@ -8,6 +8,7 @@ stage, exit code) when OUTPUT_DIR is known, except inside a git repository that 
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -20,6 +21,19 @@ from .errors import CODE_RE, NotebookError, PrivacyError, TrendsError, stage_for
 HERE = Path(__file__).resolve().parent
 TRENDS = HERE.parent
 NOTEBOOK = TRENDS / 'ticket_trends.ipynb'
+BACK_RUN = 'a back-run: latest/ was not changed'     # when a run reports no latest_note (publish.latest_note)
+
+# The filed copy of an executed notebook keeps only what the privacy scan reads (engine.scan_notebook): these output
+# formats and JSON. Images (SVG included: it can draw a name as shapes), PDFs, JavaScript and widget views are left out.
+TEXT_FORMATS = ('text/plain', 'text/markdown', 'text/html')
+WIDGET_VIEW = 'application/vnd.jupyter.widget-view+json'
+LEFT_OUT = ("[An image or other output that the privacy scan cannot read was left out of this copy of the notebook. "
+            "A published run's charts are in the charts/ folder of its run folder.]")
+ATTACHMENTS_LEFT_OUT = '[The attachments of this cell were left out of this copy of the notebook.]'
+SVG_LEFT_OUT = '[drawing left out of this copy of the notebook]'
+# a data: URI (an image inside Markdown or HTML: <img src="data:...">, ![](data:...), url(data:...)), up to its end
+DATA_URI = re.compile(r'\bdata:\s*(?:[\w.+-]+/[\w.+-]+)?\s*(?:;[^,"\'<>()]*)?,[^\s"\'<>()]*', re.IGNORECASE)
+INLINE_SVG = re.compile(r'<svg\b.*?(?:</svg\s*>|$)', re.IGNORECASE | re.DOTALL)
 
 
 def _overrides(args):
@@ -42,7 +56,7 @@ def _params(args):
 def cmd_run(args):
     P = _params(args)
     args.resolved = P                                # for the failure record (main)
-    if args.only_if_new and _already_published(P):
+    if args.only_if_new and _already_published(_notebook_run_params(P) if args.engine == 'notebook' else P):
         print('Nothing new: the latest published run used these inputs and parameters (--only-if-new).')
         return 0
     if args.engine == 'notebook':
@@ -54,8 +68,12 @@ def cmd_run(args):
 
 
 def _already_published(P):
+    """--only-if-new: the latest published run in P's OUTPUT_DIR has P's rerun key (False when P is None: the
+    parameters the run will use are not known before it runs)."""
     from . import inputs as INP
     from .publish import input_key
+    if P is None:
+        return False
     latest = P.output_dir / 'latest' / 'manifest.json'
     if not latest.exists():
         return False
@@ -85,7 +103,7 @@ def _print_result(r):
         print(f"  {w['code']}: {w['message']}" + (f"  [{w['fix']}]" if w.get('fix') else ''))
     if r.paths:
         print(f"Outputs: {r.paths.get('run_dir')}" + ('' if r.paths.get('latest_dir') else
-                                                      ' (a back-run: latest/ was not changed)'))
+                                                      f" ({r.paths.get('latest_note') or BACK_RUN})"))
         print(f"distribution_ready: {r.paths.get('distribution_ready')}")
     from .notebook import next_run_lines
     for line in next_run_lines(s, bold=False):
@@ -96,15 +114,13 @@ def run_notebook(P, args):
     """Execute ticket_trends.ipynb headless with these parameters (papermill if installed, else nbclient).
 
     The notebook reports its own run through IPA_TRENDS_RESULT (notebook.run_and_show) and only stages it. This
-    scans the executed notebook's outputs and then publishes the run, with the notebook saved in that run's folder;
-    if the scan finds a real identifier, nothing is published (P01). When the notebook stops, its code gives the
-    exit code, and the failure record keeps the executed notebook if its outputs pass the scan."""
+    scans the executed notebook (the copy that keeps only what the scan reads, _prepare_filed_copy) and then
+    publishes the run, with that copy saved in the run's folder; if the scan finds a real identifier, nothing is
+    published (P01). When the notebook stops, its code gives the exit code, and the failure record keeps the copy if
+    it passes the scan."""
     import tempfile
     from . import notebook as NB
-    # the parameters set in the file or on the command line are injected, and the notebook keeps its own values for
-    # the others; BASE_DIR always, so that relative paths name the same folders as here
-    params = {k: v for k, v in P.public().items() if P.sources.get(k, 'default') != 'default'}
-    params['BASE_DIR'] = str(P.base_dir)
+    params = _injected(P)
     tmp = Path(tempfile.mkdtemp(prefix='ipa_trends_nb_'))
     out_nb, handoff = tmp / 'executed.ipynb', tmp / 'result.json'
     keep = False
@@ -135,7 +151,7 @@ def run_notebook(P, args):
         except (OSError, ValueError):
             reported = {}
         if out_nb.exists():                       # before anything scans or files it
-            _redact_parameters(out_nb, published=failure is None and bool(reported.get('ok')))
+            _prepare_filed_copy(out_nb, published=failure is None and bool(reported.get('ok')))
         # the notebook's own parameters (its cell plus what was injected) decide what is scanned and where it goes
         PN = _notebook_params(reported, P)
         if failure is not None or not reported.get('ok'):
@@ -164,15 +180,25 @@ def run_notebook(P, args):
         saved, keep = _save_notebook(out_nb, run_dir)
         if not args.quiet:
             print(f"Published run {reported['run_id']} to {run_dir}"
-                  + (' and latest/' if latest else ' (a back-run: latest/ was not changed)'))
+                  + (' and latest/' if latest else f" ({reported.get('latest_note') or BACK_RUN})"))
         _print_result(SimpleNamespace(summary=reported.get('summary') or {}, warnings=reported.get('warnings') or [],
                                       paths={'run_dir': run_dir, 'latest_dir': reported.get('latest_dir'),
-                                             'distribution_ready': reported.get('distribution_ready')}))
+                                             'distribution_ready': reported.get('distribution_ready'),
+                                             'latest_note': reported.get('latest_note')}))
         print(saved)
         return 0
     finally:
         if not keep:
             shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _injected(P):
+    """The parameters `run --engine notebook` passes to the notebook: those set in the parameter file or with --set
+    (the notebook keeps its own values for the others), and BASE_DIR always, so that relative paths name the same
+    folders as here."""
+    params = {k: v for k, v in P.public().items() if P.sources.get(k, 'default') != 'default'}
+    params['BASE_DIR'] = str(P.base_dir)
+    return params
 
 
 def _notebook_params(reported, P):
@@ -184,6 +210,81 @@ def _notebook_params(reported, P):
         except Exception:                        # noqa: BLE001
             pass
     return P
+
+
+def _notebook_run_params(P):
+    """The parameters the notebook will run with, before it runs (for --only-if-new): the literal values of its
+    parameters cell overlaid with the injected ones, read and resolved as the notebook does. None when they cannot be
+    known without running it (the cell cannot be read, or they do not resolve: the run then says why)."""
+    cell = _cell_parameters(NOTEBOOK)
+    if cell is None:
+        return None
+    try:
+        return CFG.resolve(CFG.collect({**cell, **_injected(P)}), base_dir=P.base_dir)
+    except Exception:                            # noqa: BLE001 - e.g. a misspelt name in the cell
+        return None
+
+
+def _cell_parameters(path):
+    """{name: value} for the literal values that the notebook's cell tagged 'parameters' gives to parameter names
+    (ALL-CAPS names, and parameters written in another case, which config.collect reads too). None when the values
+    the notebook will run with cannot be read without running it: no such cell, a cell that is not Python, a
+    parameter given a value that is not a literal (N_BOOT = 2 * 1000), or a parameter set anywhere else (in another
+    cell, in a loop, ...). Other lines (comments, imports, other names) are ignored."""
+    import ast
+    import nbformat
+    try:
+        nb = nbformat.read(str(path), as_version=4)
+        code = [c for c in nb.cells if c.get('cell_type') == 'code']
+        cell = next(c for c in code if 'parameters' in c.get('metadata', {}).get('tags', []))
+        trees = [(c is cell, ast.parse(c.source if c is cell else _without_magics(c.source))) for c in code]
+    except Exception:                            # noqa: BLE001 - unreadable, so the run is not skipped
+        return None
+    values = {}
+    for in_cell, tree in trees:
+        for stmt in tree.body:
+            target = stmt.targets[0] if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 else None
+            if in_cell and isinstance(target, ast.Name) and _is_parameter(target.id):
+                try:
+                    values[target.id] = ast.literal_eval(stmt.value)
+                except (ValueError, TypeError, MemoryError, RecursionError):
+                    return None
+            elif _sets_parameter(stmt):
+                return None
+    return values
+
+
+def _is_parameter(name):
+    """A name whose value config.collect reads as a parameter (or rejects as a misspelt one)."""
+    return bool(name) and (bool(CFG.NAME_RE.match(name)) or name.upper() in CFG.DEFAULTS)
+
+
+def _sets_parameter(stmt):
+    """Whether a statement can set a parameter, at any depth: a value bound to a parameter-like name (assignments,
+    loops, with ... as), or a parameter's own name bound by an import or a definition. Other imported or defined
+    names (HTML, SVG) are modules, classes or functions, which config.collect leaves alone; a star import can bind
+    any name."""
+    import ast
+    for node in ast.walk(stmt):
+        if isinstance(node, ast.alias):
+            name = node.asname or node.name.split('.')[0]
+            if name == '*' or name.upper() in CFG.DEFAULTS:
+                return True
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            if node.name.upper() in CFG.DEFAULTS:
+                return True
+        elif isinstance(node, ast.Name) and not isinstance(node.ctx, ast.Load):
+            if _is_parameter(node.id):
+                return True
+        elif isinstance(node, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar, ast.MatchMapping)):
+            if _is_parameter(getattr(node, 'rest' if isinstance(node, ast.MatchMapping) else 'name', None)):
+                return True
+    return False
+
+
+def _without_magics(source):
+    """A code cell's source without IPython's %magic and !shell lines, which are not Python."""
+    return '\n'.join('' if line.lstrip().startswith(('%', '!')) else line for line in source.splitlines())
 
 
 def _coded():
@@ -222,12 +323,17 @@ def _notebook_error(failure, reported, executed=True):
     return NotebookError(code, text, stage=stage or stage_for(code, 'notebook'))
 
 
-def _redact_parameters(path, published=True):
-    """Leave the parameter values out of an executed notebook before it is scanned or filed: the injected cell, the
-    notebook's own parameters cell (values may have been typed into it) and papermill's metadata (which repeats both,
-    with the input and output paths). They can hold
-    absolute paths (with a user name) or whatever was typed into a text parameter, and the privacy scan reads only
-    cell outputs. A published run's manifest.json lists the parameters it used; a failure record keeps none."""
+def _prepare_filed_copy(path, published=True):
+    """Turn the executed notebook into the copy that is scanned and filed, which keeps only what the privacy scan
+    reads (engine.scan_notebook reads every text that remains):
+    - the parameter values are left out: the injected cell, the notebook's own parameters cell (values may have been
+      typed into it) and papermill's metadata (which repeats both, with the input and output paths). They can hold
+      absolute paths (with a user name) or whatever was typed into a text parameter. A published run's
+      manifest.json lists the parameters it used; a failure record keeps none;
+    - so is everything the scan cannot read, as an image can show a name that is not in any text (an SVG can draw its
+      words as shapes): every cell's attachments; every output format but text/plain, text/markdown, text/html and
+      JSON, each output losing one getting a short note instead (LEFT_OUT); the saved widget state; data: URIs
+      everywhere; inline SVG drawings in Markdown and HTML. The run's charts are in its charts/ folder."""
     import nbformat
     try:
         nb = nbformat.read(str(path), as_version=4)
@@ -240,8 +346,53 @@ def _redact_parameters(path, published=True):
         if 'injected-parameters' in tags or 'parameters' in tags:
             what = 'injected by ipa-trends run --engine notebook' if 'injected-parameters' in tags else 'cell'
             cell.source = f'# Parameters {what}: their values are left out of this copy.\n{where}'
+        rendered = cell.get('cell_type') in ('markdown', 'raw')
+        if cell.pop('attachments', None):
+            cell.source = f"{cell.source.rstrip()}\n\n{ATTACHMENTS_LEFT_OUT}"
+        cell.source = _text_only(cell.source, rendered)
+        for o in cell.get('outputs', []):
+            _keep_text_formats(o)
     nb.metadata.pop('papermill', None)          # its parameters, default_parameters (the cell's values) and paths
+    nb.metadata.pop('widgets', None)            # the widgets' saved state (an image widget holds its picture)
     nbformat.write(nb, str(path))
+
+
+def _keep_text_formats(output):
+    """Keep only the formats the privacy scan reads in one output (see _prepare_filed_copy), data: URIs removed."""
+    data, meta = output.get('data'), output.get('metadata')
+    if isinstance(data, dict):
+        left_out = [m for m in data if not (m in TEXT_FORMATS or (m.startswith('application/') and m.endswith('json')
+                                                                  and m != WIDGET_VIEW))]
+        for m in left_out:
+            del data[m]
+            if isinstance(meta, dict):
+                meta.pop(m, None)
+        for m in data:
+            data[m] = _text_only(data[m], m in ('text/html', 'text/markdown'))
+        if left_out:
+            data['text/plain'] = LEFT_OUT       # in place of a description such as '<Figure size 640x480>'
+    for k in ('text', 'evalue', 'traceback'):
+        if k in output:
+            output[k] = _text_only(output[k])
+    if isinstance(meta, dict):
+        output['metadata'] = _text_only(meta)
+
+
+def _text_only(v, rendered=False):
+    """v (text, lines, or a JSON value) without data: URIs and, where it is shown as Markdown or HTML (`rendered`),
+    without inline SVG drawings."""
+    if isinstance(v, dict):
+        return {k: _text_only(x) for k, x in v.items()}
+    if isinstance(v, list):
+        if rendered and all(isinstance(x, str) for x in v):
+            v = ''.join(v)                       # a drawing can span lines
+        else:
+            return [_text_only(x) for x in v]
+    if not isinstance(v, str):
+        return v
+    if rendered:
+        v = INLINE_SVG.sub(SVG_LEFT_OUT, v)
+    return DATA_URI.sub('', v)
 
 
 def _scan(P, path):

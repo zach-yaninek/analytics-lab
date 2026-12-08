@@ -16,17 +16,24 @@
      the 2026 cohort is still filling up; a pure age effect (Touchscreen x3 at age 3-5 years) makes no cohort stand out;
      in a 2024 Q4 back-run each row names its own window and the short history skips the interior same-age check
   5. publishing: files, manifest, privacy scan, byte-identical reruns, a planted leak stops publication and is
-     recorded in failed/; a file locked in latest/ stops the swap (E30) and leaves latest/ whole
+     recorded in failed/; an export with a month missing (not ready to distribute) goes to runs/ only and leaves
+     latest/ alone; a file locked in latest/ stops the swap (E30) and leaves latest/ whole
   5b. privacy scan: only trusted words exempt a one-word real string (a city typed into Model stops publication;
-     single-word city names that equal package words do not; PRIVACY_ALLOW lets a genuine collision through), and
+     single-word city names that equal package words do not; PRIVACY_ALLOW lets a genuine collision through); every
+     account name counts (a three-letter one in the title, a numeric one in a model label stop publication), and
      the executed-notebook scan exempts exactly what the publish scan exempts
-  6. export drift: title rows, another sheet name, a renamed header, a split Category, a renamed Trouble Code, a
-     duplicate case, dates as text, mixed date formats, a Central-time export, a closed-only export, a report filtered
-     to the quarter end, a one-month spike, removed machines, blank install dates and blank list fields
-  7. the notebook headless (papermill or nbclient) at 3, 1 and 5 months, leaving no temporary folder; BASE_DIR in a
-     parameter file; a back-run (its notebook in its own run folder, latest/ untouched); E01 and E10 give exit 2
-     and a failure record on both engines; a misspelt parameter stops it (exit 2); the command line and the
-     notebook write identical tables
+  6. export drift: title rows, another sheet name, a renamed header, a split Category (its cohort rows held back
+     too, also when split a year earlier), a renamed Trouble Code (a respelt planned-work code counts as planned
+     work; an unknown rename blocks distribution until TROUBLE_CODE_ALIASES maps it), a duplicate case, dates as
+     text, mixed date formats, a Central-time export, a closed-only export, a report filtered to the quarter end (also
+     missing its last month under DATA_END), a one-month spike, removed machines, blank install dates and blank list
+     fields
+  7. the notebook headless (papermill or nbclient) at 3, 1 and 5 months, leaving no temporary folder; --only-if-new
+     reads the notebook's parameters cell (an unchanged notebook is skipped, a cell edited to monthly runs again);
+     the notebook it files keeps no attachment, SVG or data: URI (an account name shown only in them is in no form
+     in it); BASE_DIR in a parameter file; a back-run (its notebook in its own run folder, latest/ untouched); E01
+     and E10 give exit 2 and a failure record on both engines; a misspelt parameter stops it (exit 2); the command
+     line and the notebook write identical tables
 """
 import argparse
 import hashlib
@@ -356,13 +363,41 @@ def publishing(fx, truth):
     ok('... and failed/<stamp>/error.txt records the code, stage and exit code only', not have_report or (
         records and records[-1].read_text().startswith('code: P01\nstage: privacy scan\nexit_code: 1\n')
         and leak not in records[-1].read_text()), str([r.read_text() for r in records]))
-    # a monthly run, with DATA_END six weeks before the export, while a file in latest/ is open in Excel: on Windows
-    # renaming latest/ then fails
     import os
+    from ipa_trends import cli
+    from ipa_trends import config as CFG
     from ipa_trends import publish as PUB
     from ipa_trends.errors import OutputError
     def files():
         return {str(f.relative_to(latest)): f.read_bytes() for f in latest.rglob('*') if f.is_file()}
+    # an export with a whole month missing (W03, blocking) is not ready to distribute: it goes to runs/<run_id>/ only,
+    # and latest/, which the dashboard reads, keeps the last ready run; a ready run then replaces latest/ again
+    ready_files, mfx = files(), fixture('v_missing_month', variant='missing_month', scale=0.6)[0]
+    mp = params(mfx, OUTPUT_DIR=str(out), MAKE_REPORT=True)
+    b = run(mp, publish=True)
+    bman = json.loads((b.paths['run_dir'] / 'manifest.json').read_text())
+    held = f"not ready to distribute: latest/ was not changed; the files are in runs/{b.paths['run_id']}/"
+    ok('a run that is not ready to distribute (a missing month) is published to runs/<run_id>/ only, and its manifest '
+       'says latest/ was not changed', 'W03' in [w['code'] for w in b.warnings if w.get('blocking')]
+       and b.paths['latest_dir'] is None and bman['distribution_ready'] is False
+       and bman.get('replaces_latest') is False
+       and bman.get('latest_note') == held and b.paths.get('latest_note') == held, str({k: bman.get(k) for k in (
+           'distribution_ready', 'replaces_latest', 'latest_note')}))
+    ok('... latest/ (rates_final.csv included) still holds the previous ready run, byte for byte',
+       files() == ready_files and json.loads(ready_files['manifest.json'])['run_id'] == r.paths['run_id'])
+    ok('... its email names its own run folder for the dashboard tables, not latest/',
+       f"runs/{b.paths['run_id']}/rates_final.csv (not ready to distribute: latest/ was not changed)"
+       in (b.paths['run_dir'] / 'email_summary.txt').read_text())
+    ok('... and --only-if-new will run it again (it compares with latest/, which the run left alone)',
+       not cli._already_published(CFG.resolve(mp)) and cli._already_published(CFG.resolve(p)))
+    again = run({**p, 'REPORT_TITLE': 'Service-ticket trends (again)', 'MAKE_CHARTS': False}, publish=True)
+    lman = json.loads((latest / 'manifest.json').read_text())
+    ok('a ready run still replaces latest/', again.paths['distribution_ready'] and again.paths['run_id'] not in (
+        r.paths['run_id'], b.paths['run_id']) and lman['run_id'] == again.paths['run_id']
+       and (latest / 'rates_final.csv').exists())
+    ok('... and its manifest says so', lman.get('replaces_latest') is True and lman.get('latest_note', '') is None)
+    # a monthly run, with DATA_END six weeks before the export, while a file in latest/ is open in Excel: on Windows
+    # renaming latest/ then fails
     previous = files()
     real, waits = os.replace, PUB.RETRY_WAITS
 
@@ -400,17 +435,18 @@ def variants(base_runs, quick):
     cases = [('title_rows', {}, None, 'W20'), ('sheet_name', {}, None, 'W18'), ('header_alias', {}, 'E03', None),
              ('header_alias', {'COLUMN_ALIASES': {'Trouble Code Cat.': 'Trouble Code Category'}}, None, None),
              ('duplicate_case', {}, 'E04', None), ('text_dates', {}, None, 'W13'), ('mixed_dates', {}, 'E05', None),
-             ('category_split', {}, None, 'W04'), ('trouble_code_rename', {}, None, 'W04'),
+             ('category_split', {}, None, 'W04'), ('trouble_code_rename', {}, None, 'W28'),
              ('central_clock', {'CASE_CLOCK_TZ': 'America/Chicago'}, None, None),
              ('closed_only', {}, None, 'W26'), ('quarter_end_filter', {}, None, None),
              ('baseline_spike', {'RERUN_FREQUENCY': 'monthly'}, None, None), ('removed_2x', {}, None, None),
              ('blank_install', {}, None, 'W08'), ('blank_list_fields', {}, None, 'W22'),
-             ('missing_month', {}, None, 'W03')]
+             ('missing_month', {}, None, 'W03'), ('missing_last_month', {'DATA_END': '2026-09-30'}, None, 'W03')]
     if quick:
         cases = [c for c in cases if c[0] in ('title_rows', 'header_alias', 'mixed_dates', 'category_split',
-                                              'quarter_end_filter', 'missing_month')]
+                                              'trouble_code_rename', 'quarter_end_filter', 'missing_month',
+                                              'missing_last_month')]
     for variant, kw, want_code, want_warning in cases:
-        fx, _ = fixture(f'v_{variant}', variant=variant, scale=0.6)
+        fx, vtruth = fixture(f'v_{variant}', variant=variant, scale=0.6)
         r, code = code_of(lambda: run(params(fx, **kw)))
         label = f'{variant}{" with " + ",".join(kw) if kw else ""}'
         if want_code:
@@ -426,6 +462,13 @@ def variants(base_runs, quick):
             w03 = [w for w in r.warnings if w['code'] == 'W03']
             ok('missing_month: the month with no rows is named, and the run is not marked ready to distribute',
                len(w03) == 1 and '2025-11' in w03[0]['message'] and bool(w03[0].get('blocking')), str(w03))
+        if variant == 'missing_last_month':
+            # DATA_END declares a full 2026 Q3 whose September is missing: the last month is covered whole, so it is
+            # checked (it used to be skipped as possibly partial, and the quarter read as a false fall of about 30%)
+            w03 = [w for w in r.warnings if w['code'] == 'W03']
+            ok('missing_last_month with DATA_END at the quarter end: September is named and the run is not marked '
+               'ready to distribute', len(w03) == 1 and '(2026-09)' in w03[0]['message']
+               and bool(w03[0].get('blocking')), str(w03))
         if variant == 'category_split':
             door = c[(c.stratum_dim == 'fleet') & (c.issue_group == 'Door') & (c.issue_level != 'all')]
             ok('category_split: Door is not flagged (taxonomy change)', not door.status.isin(['higher', 'lower']).any()
@@ -433,10 +476,20 @@ def variants(base_runs, quick):
             held = [w['message'] for w in r.warnings if w['code'] == 'W27']
             ok('category_split: W27 names no group whose total W04 already held back', not held, str(held))
         if variant == 'trouble_code_rename':
-            # renamed planned work lands in Unmapped, which is never tested, and blocks Other; Door keeps the planted
-            # Deposit Door rise, so it is not part of this check
+            # 'Preventive Maintenance' is read as the planned-work code 'Preventative Maintenance' (W28): planned work
+            # stays planned, so nothing leaks into Unmapped or Other; Door keeps the planted Deposit Door rise, so it
+            # is not part of this check
             leak = c[c.issue_group.isin(['Other', 'Unmapped']) & c.status.isin(['higher', 'lower'])]
             ok('trouble_code_rename: no false flag in Other or Unmapped', leak.empty, str(list(leak.issue)))
+            fl = c[(c.stratum_dim == 'fleet') & (c.issue_key == 'all')]
+            info = vtruth['variant_info']
+            ok('trouble_code_rename: the renamed planned work counts as planned (planned tickets as in the export), '
+               'no fleet flag, and the run is ready to distribute',
+               r.facts['tickets']['planned'] == vtruth['counts']['planned']
+               and r.facts['tickets']['planned_codes_respelt'] == info['rows']
+               and not fl.status.isin(['higher', 'lower']).any() and not any(w['blocking'] for w in r.warnings),
+               f"planned {r.facts['tickets']['planned']} of {vtruth['counts']['planned']}; fleet "
+               f"{list(fl.status)}; blocking {[w['code'] for w in r.warnings if w['blocking']]}")
         if variant == 'quarter_end_filter':
             ok('quarter_end_filter: 2026 Q3 is final, not stuck provisional', r.summary.get('latest_label') == '2026 Q3',
                r.summary.get('latest_label'))
@@ -450,11 +503,19 @@ def variants(base_runs, quick):
         if variant == 'closed_only':
             ok('closed_only: not marked ready to distribute', any(w.get('blocking') for w in r.warnings))
     split_category(quick)
+    renamed_planned_work()
+    taxonomy_cohorts()
     all_mapped()
     if base is not None:
         c = base.tables['changes']
         ok('unchanged fixture: no Category is taken to have appeared or disappeared',
            not c.not_tested_reason.str.contains('appeared or disappeared').any())
+        k = base.tables['cohort_contrasts']
+        blocking = [w['code'] for w in base.warnings if w['blocking']]
+        ok('unchanged fixture: no cohort row is held back as a taxonomy change, no W03 (its last month is partly '
+           'covered) or W28, and the run is ready to distribute', not k.not_tested_reason.str.contains('taxonomy').any()
+           and not {'W03', 'W28'} & {w['code'] for w in base.warnings} and not blocking,
+           str(sorted(set(k.not_tested_reason[k.not_tested_reason.str.contains('taxonomy')])) + blocking))
         zero = c[(c.tickets_latest == 0) & c.change_ratio.notna()]
         ok(f'cells with no tickets in the latest period ({len(zero)}): the ratio lies inside its interval',
            ((zero.ci_lo <= zero.change_ratio) & (zero.change_ratio <= zero.ci_hi)).all())
@@ -525,6 +586,92 @@ def label_baseline(r):
        set(pub[pub.baseline_set == 'labels'].baseline_labels) == {'2024 Q2; 2024 Q3; 2024 Q4'}
        and set(pub[pub.baseline_set == 'all'].baseline_labels) == {'2024 Q1; 2024 Q2; 2024 Q3; 2024 Q4'},
        str(sorted(set(pub.baseline_labels))))
+
+
+def renamed_planned_work():
+    """Planned work under a renamed Trouble Code would count as unplanned tickets. With planned work as common as
+    unplanned tickets (pm_share 1), 'Preventive Maintenance' from 2026-07-01 doubled the fleet's 2026 Q3 rate (a
+    false flag at 2.06x, in a run marked ready to distribute). The respelt code is now read as planned work; a rename
+    no spelling rule recognises ('Scheduled Maintenance') leaves almost half of the quarter's unplanned tickets
+    unmapped, which holds back every all-ticket test and blocks distribution until TROUBLE_CODE_ALIASES classifies
+    it."""
+    lean = {'STRATIFY_BY': ['install_cohort'], 'CATEGORY_DIMS': ['fleet']}
+
+    def flagged_all(r):
+        c, k = r.tables['changes'], r.tables['cohort_contrasts']
+        return (list(c[(c.issue_level == 'all') & c.status.isin(['higher', 'lower'])].stratum)
+                + list(k[(k.issue_level == 'all') & k.status.str.startswith('stands_out')].install_cohort))
+    fx, truth = fixture('v_rename_pm_heavy', variant='trouble_code_rename', scale=0.6, pm_share=1.0)
+    r = run(params(fx, **lean))
+    t = r.facts['tickets']
+    ok('Preventive Maintenance with heavy planned work: read as planned work (W28; planned tickets as in the export), '
+       'no all-ticket flag or cohort call-out, ready to distribute',
+       t['planned'] == truth['counts']['planned'] and t['planned_codes_respelt'] == truth['variant_info']['rows']
+       and not flagged_all(r) and 'W28' in {w['code'] for w in r.warnings}
+       and not any(w['blocking'] for w in r.warnings),
+       f"planned {t['planned']} of {truth['counts']['planned']}; flagged {flagged_all(r)}")
+    fx, truth = fixture('v_rename_scheduled_pm_heavy', variant='trouble_code_rename', scale=0.6, pm_share=1.0,
+                        rename_to='Scheduled Maintenance')
+    r = run(params(fx, **lean))
+    c, k = r.tables['changes'], r.tables['cohort_contrasts']
+    w04 = [w for w in r.warnings if w['code'] == 'W04']
+    held = 'possible taxonomy change: '
+    ok('Scheduled Maintenance (a rename no spelling rule knows): W04 is blocking and points to TROUBLE_CODE_ALIASES, '
+       'and every all-ticket test and cohort row is held back with the share of unmapped tickets',
+       len(w04) == 1 and w04[0]['blocking'] and 'TROUBLE_CODE_ALIASES' in w04[0]['fix']
+       and c[c.issue_level == 'all'].not_tested_reason.str.startswith(held).all()
+       and k[k.issue_level == 'all'].not_tested_reason.str.startswith(held).all() and not flagged_all(r),
+       f"{w04}; {sorted(set(c[c.issue_level == 'all'].not_tested_reason))}")
+    r = run(params(fx, TROUBLE_CODE_ALIASES={'Scheduled Maintenance': 'Preventative Maintenance'}, **lean))
+    ok('... and TROUBLE_CODE_ALIASES classifies it: planned tickets as in the export, nothing held back, no all-ticket '
+       'flag, ready to distribute', r.facts['tickets']['planned'] == truth['counts']['planned']
+       and not any(w['blocking'] for w in r.warnings) and not flagged_all(r)
+       and not r.tables['changes'].not_tested_reason.str.startswith(held).any(),
+       f"planned {r.facts['tickets']['planned']} of {truth['counts']['planned']}; flagged {flagged_all(r)}")
+
+
+def taxonomy_cohorts():
+    """The taxonomy gate holds back cohort rows as it holds back the time-trend tests. Before, a fleet-wide rename in
+    2026 Q3 (category_split with both new names aliased to one, at five times the fixture's size) called out 2026
+    installs on the new name at 2.84x the rest of the fleet and 17.5x the same age, though the time trend held the
+    Category back. Null fixture (no planted effect), Deposit Door split from 2026-07-01: nothing mapped (W04 blocks
+    Door at every level), or the new names in REQUEST_TYPES_LOCAL (an appeared and a vanished Category hold back
+    Door's Categories). Split from 2025-07-01, the whole baseline uses the new names and the time-trend gate no
+    longer applies, but the old name stops within the cohort history: it is held back as a broken series."""
+    local = TMP / 'request_types_local.csv'
+    local.write_text('trouble_code,category,group\nElectro/Mechanical,Deposit Door - Latch,Door\n'
+                     'Electro/Mechanical,Deposit Door - Sensor,Door\n', encoding='utf-8')
+    names = ['Deposit Door', 'Deposit Door - Latch', 'Deposit Door - Sensor']
+    held = 'possible taxonomy change'
+    for label, name, build, kw in (
+            ('split in 2026 Q3, nothing mapped', 'v_category_split_null', {}, {}),
+            ('split in 2026 Q3, new names in REQUEST_TYPES_LOCAL', 'v_category_split_null', {},
+             {'REQUEST_TYPES_LOCAL': str(local)}),
+            ('split from 2025-07-01, new names in REQUEST_TYPES_LOCAL', 'v_category_split_null_2025q3',
+             {'split_from': '2025-07-01'}, {'REQUEST_TYPES_LOCAL': str(local)})):
+        fx, _ = fixture(name, variant='category_split', null=True, scale=0.6, **build)
+        r = run(params(fx, **kw))
+        c, k = r.tables['changes'], r.tables['cohort_contrasts']
+        out = k[k.status.str.startswith('stands_out')]
+        ok(f'category_split null fixture, {label}: no cohort call-out', out.empty,
+           str(list(zip(out.install_cohort, out.issue))[:6]))
+        every = k.issue_level == 'all'
+        if 'nothing mapped' in label:
+            # W04 holds Door back at every level; the new names are 15% of the quarter's tickets, more than
+            # MAX_UNMAPPED_SHARE, so the all-ticket rows are held back too (the run is not ready to distribute)
+            want, all_held = k[(k.issue_group == 'Door') | every], True
+        elif '2025' in label:
+            want, all_held = k[k.issue == 'Deposit Door'], False      # the old name: a broken series
+            em = c[c.issue_group.isin(['Door', 'Mechanical'])]
+            ok(f'category_split null fixture, {label}: the time-trend gate does not apply to Door or Mechanical',
+               not em.not_tested_reason.str.contains(held).any() and 'W27' not in {w['code'] for w in r.warnings},
+               str(sorted(set(em.not_tested_reason[em.not_tested_reason.str.contains(held)]))))
+        else:
+            want, all_held = k[(k.issue_group == 'Door') & (k.issue_level == 'category') & k.issue.isin(names)], False
+        ok(f'category_split null fixture, {label}: its cohort rows are held back as a possible taxonomy change',
+           len(want) > 0 and want.not_tested_reason.str.startswith(held).all()
+           and k[every].not_tested_reason.str.startswith(held).all() == all_held,
+           str(sorted(set(want.not_tested_reason))))
 
 
 def all_mapped():
@@ -598,6 +745,7 @@ def notebook(fx):
         rc = cli.main(argv)
         ok(f'notebook headless at {freq}: exit 0', rc == 0, rc)
         ok(f'notebook headless at {freq}: executed notebook saved', bool(list(out.glob('runs/*/executed_notebook.ipynb'))))
+    notebook_cell_and_images(fx, cli)
     ok('notebook headless: no temporary folder is left behind', not list(nbtmp.iterdir()), str(list(nbtmp.iterdir())))
     # BASE_DIR in a parameter file: the notebook reads and writes the folders the parameters name
     base = TMP / 'nb_base'
@@ -689,6 +837,76 @@ def notebook(fx):
     ok('the command line and the notebook write byte-identical tables', a == b and len(a) > 0)
 
 
+def notebook_cell_and_images(fx, cli):
+    """--only-if-new with --engine notebook reads what the notebook will run with (its parameters cell, overlaid with
+    --set), and the notebook it files keeps nothing the privacy scan cannot read. nb_quarterly was published above
+    with RERUN_FREQUENCY=quarterly set; the committed cell says quarterly too, so nothing is new. A copy of the
+    notebook whose cell says monthly, and which shows an account name in images only (a Markdown attachment, an SVG
+    output and an HTML output with an SVG data: URI), runs, and the copy it files holds none of them."""
+    import base64
+    import contextlib
+    import io
+    import nbformat
+    from ipa_trends import config as CFG
+    from ipa_trends.definitions import fleet_exposure_copy as FX
+    from ipa_trends.engine import real_strings, scan_notebook
+    out = TMP / 'nb_quarterly'
+    argv = ['run', '--engine', 'notebook', '--set', f'CASE_EXPORTS={fx}/IPA_CaseHistory_*.xlsx', '--set',
+            f'EQUIPMENT_LISTS={fx}/IPA_Active_Equipment_list_*.xlsx', '--set', f'OUTPUT_DIR={out}', '--set',
+            'N_BOOT=400', '--set', 'MAKE_CHARTS=False', '--set', 'MAKE_REPORT=False', '--quiet', '--only-if-new']
+
+    def new_run():
+        said = io.StringIO()
+        with contextlib.redirect_stdout(said):
+            rc = cli.main(argv)
+        return rc, 'Nothing new' not in said.getvalue()
+    ok('--only-if-new with --engine notebook: an unchanged notebook with unchanged inputs is skipped',
+       new_run() == (0, False))
+    P = CFG.resolve({'CASE_EXPORTS': f'{fx}/IPA_CaseHistory_*.xlsx',
+                     'EQUIPMENT_LISTS': f'{fx}/IPA_Active_Equipment_list_*.xlsx'})
+    accounts = real_strings(P)['accounts']
+    name = next(a for a in json.loads((fx / 'truth.json').read_text())['fake_strings']['accounts']
+                if FX.norm(a) in accounts)
+    svg = f'<svg xmlns="http://www.w3.org/2000/svg" width="300" height="40"><text x="5" y="25">{name}</text></svg>'
+    svg64 = base64.b64encode(svg.encode()).decode()
+    nb = nbformat.read(str(TRENDS / 'ticket_trends.ipynb'), as_version=4)
+    cell = next(c for c in nb.cells if 'parameters' in c.metadata.get('tags', []))
+    cell.source = cell.source.replace("RERUN_FREQUENCY = 'quarterly'", "RERUN_FREQUENCY = 'monthly'")
+    note = nbformat.v4.new_markdown_cell('Site notes: ![note](attachment:note.svg)')
+    note['attachments'] = {'note.svg': {'image/svg+xml': svg64}}
+    show = nbformat.v4.new_code_cell(                      # the name is in no cell's text
+        'from IPython.display import HTML, SVG, display\nimport base64\n'
+        f'svg = bytes({list(svg.encode())}).decode()\ndisplay(SVG(svg))\n'
+        "display(HTML('<img src=\"data:image/svg+xml;base64,' + base64.b64encode(svg.encode()).decode() + '\">'))")
+    nb.cells[3:3] = [note, show]                         # after the cell that runs, before the closing notes
+    edited = TMP / 'nb_monthly_with_images.ipynb'
+    nbformat.write(nb, str(edited))
+    saved, cli.NOTEBOOK = cli.NOTEBOOK, edited
+    try:
+        rc, ran = new_run()
+        man = json.loads((out / 'latest' / 'manifest.json').read_text())
+        ok('... a parameters cell edited to monthly is new: the run goes ahead and publishes a monthly run',
+           rc == 0 and ran and man['parameters']['RERUN_FREQUENCY'] == '1M', f"{rc} {ran} {man['run_id']}")
+        ok('... after which it is skipped', new_run() == (0, False))
+    finally:
+        cli.NOTEBOOK = saved
+    filed = out / 'runs' / man['run_id'] / 'executed_notebook.ipynb'
+    text = filed.read_text(encoding='utf-8') if filed.exists() else ''
+    cells = json.loads(text)['cells'] if text else []
+    formats = {m for c in cells for o in c.get('outputs', []) for m in o.get('data', {})}
+    ok('a notebook showing an account name in a Markdown attachment, an SVG output and an HTML data: URI files a copy '
+       'with none of them (the name in no form), whose scan is 0',
+       len(cells) == len(nb.cells) + 1 and not any('attachments' in c for c in cells) and 'image/svg+xml' not in formats
+       and name not in text and svg64[:24] not in text and 'data:image' not in text and scan_notebook(P, filed) == 0,
+       f'{len(cells)} cells, formats {sorted(formats)}')
+    shown = nbformat.v4.new_notebook()                   # the name is real: the scan counts it in an SVG output
+    shown.cells = [nbformat.v4.new_code_cell('display(SVG(svg))')]
+    shown.cells[0].outputs = [nbformat.v4.new_output('display_data', data={'image/svg+xml': svg})]
+    nbformat.write(shown, str(TMP / 'nb_svg_output.ipynb'))
+    ok('... and the scan counts the same name in an SVG output (belt and braces)',
+       scan_notebook(P, TMP / 'nb_svg_output.ipynb') == 1)
+
+
 def privacy_scan(fx, null_fx):
     """Only trusted words (package literals, request-type labels) exempt a one-word real string: copies of the
     fixtures with edited equipment lists, published end to end, and the executed-notebook scan on the same words."""
@@ -756,6 +974,46 @@ def privacy_scan(fx, null_fx):
     code, hits = published(params(rfx, OUTPUT_DIR=str(TMP / 'out' / 'priv_remote'), PRIVACY_ALLOW=['Remote'], **lean))
     ok("... which PRIVACY_ALLOW = ['Remote'] lets through, with 0 privacy hits", code is None and hits == 0,
        f'{code} {hits}')
+    code, hits = published(params(null_fx, OUTPUT_DIR=str(TMP / 'out' / 'priv_null')))
+    ok('the null fixture publishes with 0 privacy hits (the default fixture: section 5)', code is None and hits == 0,
+       f'{code} {hits}')
+
+    # every account name counts, whatever its length: a three-letter one and a fully numeric one (5 digits)
+    def accounts(rows, c):
+        by = {}
+        for r in rows:
+            by.setdefault(r[c['Account Name']].value, []).append(r)
+        for name, new in zip(sorted(a for a, rs in by.items() if a and len(rs) >= 3), ('Zqx', '40917')):
+            for r in by[name]:
+                r[c['Account Name']].value = new
+    afx = edited(fx, 'accounts', accounts)
+    out = TMP / 'out' / 'priv_accounts'
+    code, hits = published(params(afx, OUTPUT_DIR=str(out), MAKE_REPORT=True, **lean))
+    ok("accounts named 'Zqx' and '40917' publish with 0 privacy hits (report included)", code is None and hits == 0,
+       f'{code} {hits}')
+    out = TMP / 'out' / 'priv_short'
+    r, code = code_of(lambda: run(params(afx, OUTPUT_DIR=str(out), MAKE_REPORT=True, REPORT_TITLE='Trends for Zqx',
+                                         **lean), publish=True))
+    ok('a three-letter account name typed into REPORT_TITLE stops publication (P01)', code == 'P01', code)
+    ok('... and nothing is published', not list(out.glob('runs/*/manifest.json')) and not (out / 'latest').exists())
+
+    def numeric_label(rows, c):
+        for r in [r for r in rows if str(r[c['Account Name']].value) == '40917'][:3]:
+            r[c['Model']].value = 'LVD 40917'
+    out = TMP / 'out' / 'priv_numeric'
+    r, code = code_of(lambda: run(params(edited(afx, 'numeric', numeric_label), OUTPUT_DIR=str(out), **lean),
+                                  publish=True))
+    ok('a fully numeric account name in a model label stops publication (P01)', code == 'P01', code)
+    ok('... and nothing is published', not list(out.glob('runs/*/manifest.json')) and not (out / 'latest').exists())
+
+    def no_account(rows, c):                     # W22 quotes the package's own label for them, '[no account]'
+        for r in rows[:3]:
+            r[c['Account Name']].value = None
+    nfx = edited(fx, 'no_account', no_account)
+    r, code = code_of(lambda: run(params(nfx, OUTPUT_DIR=str(TMP / 'out' / 'priv_none'), **lean), publish=True))
+    man = json.loads((r.paths['run_dir'] / 'manifest.json').read_text()) if r is not None else {}
+    ok("machines listed without an Account Name publish with 0 privacy hits ('[no account]' is not a name)",
+       code is None and man['privacy']['hits'] == 0 and 'W22' in {w['code'] for w in man['warnings']}, code)
 
     def notebook_with(name, text):
         nb = nbformat.v4.new_notebook()

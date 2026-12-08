@@ -272,6 +272,27 @@ def closed_only_check(tickets, extracted, warn, days=14, at_least=30):
                  blocking=True)
 
 
+def unmapped_blocks(warn, cinfo, latest_label):
+    """W04 becomes blocking when the latest period's unmapped combinations exceed MAX_UNMAPPED_SHARE of its unplanned
+    tickets (compare.unmapped_guard): the run cannot tell a renamed planned-work code, which would count planned work
+    as unplanned tickets, from a renamed or split Category, so the all-ticket tests were held back and the numbers
+    may be wrong until the new codes are classified."""
+    n, of = cinfo['unmapped_tickets_latest'], cinfo['unplanned_tickets_latest']
+    text = (f'in {latest_label}, {n:,} of the {of:,} unplanned tickets ({100 * n / of:.1f}%) have such a combination: '
+            'a possible taxonomy change (a renamed Trouble Code would count planned work as unplanned tickets), so no '
+            'change or cohort difference in all unplanned tickets was tested and the run is not marked ready to '
+            'distribute')
+    fix = ('classify the new codes (see unmapped.csv): map a renamed Trouble Code to the old one in '
+           'TROUBLE_CODE_ALIASES, a renamed or split Category to the old one in CATEGORY_ALIASES, and add genuinely '
+           'new Trouble Code x Category combinations to REQUEST_TYPES_LOCAL')
+    for w in warn.items:
+        if w['code'] == 'W04':
+            w.update(message=f"{w['message']}; {text}", fix=fix, blocking=True)
+            return
+    warn.add('W04', f'Trouble Code x Category combinations are missing from the request-type reference; {text}', fix,
+             blocking=True)
+
+
 def _run(P, verbose, out):
     say = out if verbose else (lambda *a, **k: None)
     warn = INP.Warnings()
@@ -343,16 +364,7 @@ def _run(P, verbose, out):
         warn.add('W17', f'{near} serial(s) with tickets are missing from the equipment list but would match it if case '
                         'or leading zeros were ignored; they are left out, as in the original analysis',
                  'check whether either export changed how serial numbers are written')
-    # a month with far fewer case rows than usual, or none at all, suggests a broken or partial export: every month
-    # of the covered window counts, including months with no rows (a groupby over the rows would skip those)
-    months = case_months(tickets.loc[~outside, 'ts'], d0, d1)
-    full = months.iloc[1:-1] if len(months) > 2 else months.iloc[0:0]          # the first and last can be partial
-    typical = months[months > 0].median() if (months > 0).any() else 0
-    low = full[full < 0.2 * typical]
-    if len(low):
-        warn.add('W03', f'{len(low)} month(s) hold under 20% of the usual number of case rows ('
-                        f'{", ".join(str(m) for m in low.index)}); the export may be incomplete',
-                 'export the full date range again', blocking=True)
+    completeness_check(tickets.loc[~outside, 'ts'], d0, d1, warn)
 
     # the reporting grid, its label quality and statuses
     grid = CAD.period_grid(P.cadence, d0, d1, P.YEAR_START_MONTH, P.FISCAL_YEAR_NAMED_BY, P.ANCHOR_DATE,
@@ -416,6 +428,8 @@ def _run(P, verbose, out):
         if not cinfo['enough']:
             warn.add('W15', f'only {len(k)} of {cinfo["baseline_intended"]} baseline {P.cadence.plural} are final, '
                             'so no change is tested', 'a longer case export gives a full baseline')
+        if cinfo.get('all_tickets_held_back'):
+            unmapped_blocks(warn, cinfo, grid.label[latest_pos])
         # groups whose Category-level tests the appeared / vanished rule held back while their totals stayed tested;
         # groups that unmapped combinations block at every level are W04's (their totals are not tested either)
         held = cinfo.get('taxonomy_moved_groups') or []
@@ -428,8 +442,9 @@ def _run(P, verbose, out):
                      'if a Category was renamed or split, map each new name to the old one in CATEGORY_ALIASES so its '
                      'series continues; use REQUEST_TYPES_LOCAL only for genuinely new combinations')
         say('Comparing install cohorts')
-        contrasts, kinfo = COH.contrasts(ctx, latest_pos)
-        prevc = COH.contrasts(ctx, prev_pos)[0] if prev_pos is not None else None
+        # the comparison's taxonomy gate holds back cohort rows too, in this window and in the one before it
+        contrasts, kinfo = COH.contrasts(ctx, latest_pos, taxonomy=cinfo)
+        prevc = COH.contrasts(ctx, prev_pos, taxonomy=cinfo)[0] if prev_pos is not None else None
         contrasts = COH.add_persisting(contrasts, prevc)
         if not contrasts.empty:
             contrasts['sentence'] = [COH.sentence(r) for r in contrasts.itertuples()]   # each row's own window
@@ -488,6 +503,27 @@ def case_months(ts, d0, d1):
     if len(counts):
         first, last = min(first, counts.index.min()), max(last, counts.index.max())
     return counts.reindex(pd.period_range(first, last, freq='M'), fill_value=0).astype(int)
+
+
+def completeness_check(ts, d0, d1, warn):
+    """W03 (blocking): a month with far fewer case rows than usual, or none at all, suggests a broken or partial
+    export. Every month that the window [d0, d1) covers fully counts, months with no rows included (a groupby over
+    the rows would skip those), and so does an edge month when the window covers it whole: the first month when d0
+    is its first day, the last when d1 is the first day of the next month (a declared DATA_END at a month's end). A
+    partly covered edge month stays out of the check and of the typical (median) month."""
+    def naive(x):
+        x = pd.Timestamp(x)
+        return x.tz_localize(None) if x.tzinfo is not None else x
+    months = case_months(ts, d0, d1)
+    covered = (months.index.to_timestamp() >= naive(d0)) & ((months.index + 1).to_timestamp() <= naive(d1))
+    full = months[covered]
+    typical = full[full > 0].median() if (full > 0).any() else 0
+    low = full[full < 0.2 * typical]
+    if len(low):
+        warn.add('W03', f'{len(low)} month(s) hold under 20% of the usual number of case rows ('
+                        f'{", ".join(str(m) for m in low.index)}); the export may be incomplete',
+                 'export the full date range again', blocking=True)
+    return low
 
 
 def data_quality(grid, tickets, popres, t, mp, unl, unplanned_window, P):
@@ -601,26 +637,50 @@ def real_strings(P):
 def scan_notebook(P, path):
     """Number of places in an executed notebook that show a real identifier. Everything the filed copy keeps is read:
     every cell's source (Markdown and code, cells a user added included), every text output (tracebacks too) and
-    the metadata, except the kernel's description and Jupyter's execution timestamps, which the machine writes. The
-    notebook's own wording is package text (notebook_text.py), so it is trusted like every other package string."""
+    the metadata (the notebook's, each cell's and each output's), except the kernel's description and Jupyter's
+    execution timestamps, which the machine writes. The filed copy keeps no image, attachment or data: URI
+    (cli._prepare_filed_copy), as an image can show a name that no text holds; should a notebook still hold them, SVG
+    text and the text of attachments are read too. The notebook's own wording is package text (notebook_text.py), so
+    it is trusted like every other package string."""
+    import base64
+    import binascii
     import nbformat
     nb = nbformat.read(str(path), as_version=4)
     ansi = re.compile(r'\x1b\[[0-9;]*[A-Za-z]')
 
     def joined(v):
         return ''.join(v) if isinstance(v, list) else str(v)
+
+    def svg_text(s):
+        if '<' in s:
+            return s
+        try:
+            return base64.b64decode(''.join(s.split()), validate=True).decode('utf-8', 'replace')
+        except (binascii.Error, ValueError):
+            return s
+
+    def bundle(data):                            # an output's or attachment's formats that hold text
+        out = []
+        for mime, v in (data or {}).items():
+            if mime.endswith('json'):            # any JSON value (a list of numbers too)
+                out.append(' '.join(map(str, FX.json_strings(v))))
+            elif mime.startswith('text/'):
+                out.append(joined(v))
+            elif mime == 'image/svg+xml':        # markup, base64-encoded in an attachment
+                out.append(svg_text(joined(v)))
+        return out
     texts = [str(s) for s in FX.json_strings({k: v for k, v in nb.metadata.items()
                                               if k not in ('kernelspec', 'language_info')})]
     for cell in nb.cells:
         texts.append(joined(cell.get('source', '')))
         texts += [str(s) for s in FX.json_strings({k: v for k, v in cell.get('metadata', {}).items()
                                                   if k != 'execution'})]
+        for name, data in (cell.get('attachments') or {}).items():
+            texts += [str(name)] + bundle(data)
         for o in cell.get('outputs', []):
             if 'text' in o:
                 texts.append(joined(o['text']))
-            for mime, v in o.get('data', {}).items():
-                if mime.startswith('text/') or mime.endswith('json'):
-                    texts.append(joined(v) if not isinstance(v, dict) else ' '.join(map(str, FX.json_strings(v))))
+            texts += bundle(o.get('data')) + [str(s) for s in FX.json_strings(o.get('metadata') or {})]
             if o.get('output_type') == 'error':
                 texts += [str(o.get('ename', '')), str(o.get('evalue', ''))]
                 texts += [ansi.sub('', str(t)) for t in o.get('traceback', [])]

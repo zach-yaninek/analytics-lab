@@ -61,6 +61,7 @@ def run_and_show(params):
     _hand_off(handoff, {'ok': True, 'run_id': paths['run_id'], 'output_dir': str(P.output_dir),
                         'run_dir': str(paths['run_dir']), 'staged': str(paths['staged']),
                         'latest_dir': str(paths['latest_dir']) if paths.get('latest_dir') else None,
+                        'latest_note': paths.get('latest_note'),
                         'distribution_ready': bool(paths.get('distribution_ready')), 'params': P.public(),
                         'summary': result.summary, 'warnings': result.warnings})
     return result
@@ -89,7 +90,9 @@ def show(result):
         lines.append(f"- {p['label']} is {p['status'].replace('_', ' ')}: {p['reason']}")
     paths = result.paths or {}
     if paths.get('run_dir'):
-        where = ('(also copied to `latest/`)' if paths.get('latest_dir') else
+        where = ('(also copied to `latest/`)' if paths.get('latest_dir') else       # as publish.latest_note
+                 '(not ready to distribute: `latest/` was not changed; the files are in '
+                 f"`runs/{Path(str(paths['run_dir'])).name}/`)" if paths.get('distribution_ready') is False else
                  '(a back-run: `latest/` was not changed; send the files from this run folder)')
         lines.append(f"**Outputs:** `{paths['run_dir']}` {where}. "
                      f"Ready to distribute: **{'yes' if paths.get('distribution_ready') else 'no'}**.")
