@@ -128,8 +128,9 @@ COMMENTS = {
     'MAX_OPEN_SHARE': 'a period with more of its tickets still open stays provisional',
     'MAX_BLANK_CATEGORY_SHARE': 'above this share of blank Categories (or twice the typical share), issue-level '
                                 'comparisons skip the period',
-    'MAX_UNMAPPED_SHARE': 'above this share of unmapped tickets, affected groups are not tested; above it in the whole '
-                          'latest period, no all-ticket test either (W04 then blocks distribution)',
+    'MAX_UNMAPPED_SHARE': 'above this share of unmapped tickets, affected groups are not tested, nor is an all-ticket '
+                          'cell above it in the latest period or its baseline (for the fleet, W04 then blocks '
+                          'distribution)',
     'STRATIFY_BY': "breakdowns: 'install_cohort', 'family', 'model', 'age_group', 'service_status', ...",
     'CATEGORY_DIMS': 'breakdowns that also get Category-level rates',
     'INSTALL_COHORT_WIDTH': "width of install cohorts: '1 year', '6 months', 'quarterly'...",

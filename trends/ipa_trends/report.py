@@ -76,7 +76,7 @@ def build(result, tables, P, stage_dir, run_id, ready=True):
     R.ready = ready
     S = STYLE.load() if P.MAKE_CHARTS in ('auto', True) else None
     if P.MAKE_CHARTS is False:
-        R.no_charts = 'charts are switched off (MAKE_CHARTS = False)'
+        R.no_charts = 'charts are disabled (MAKE_CHARTS = False)'
     elif S is None:
         R.no_charts = 'matplotlib is not installed'
     charts = _draw_charts(S, R, stage / 'charts') if S is not None else []
@@ -577,6 +577,16 @@ class _Run:
         """The run's cohort window, with the issue-level window when it is shorter: '2025 Q4 to 2026 Q3' or
         '2024 Q1 to 2024 Q4 (for issues, only the 3 final quarters with complete Category labels)'."""
         return self.window_text + (f' ({self.window_note})' if self.window_note else '')
+
+    def broken_series_text(self):
+        """'' or one line naming the Categories whose install-cohort comparisons were held back because their fleet
+        series starts or stops within the cohort history (cohorts.broken_series): a possible taxonomy change."""
+        names = (self.facts.get('cohorts') or {}).get('taxonomy_broken_series') or []
+        if not names:
+            return ''
+        return (f'Not compared by install cohort, as a possible taxonomy change: {", ".join(names)}, whose series '
+                f'{"starts or stops" if len(names) == 1 else "start or stop"} within the cohort history (a renamed or '
+                'split Category, for example).')
 
     def cohort_item(self, r):
         """A cohort call-out in one line, over the row's own window (window_label): the engine's sentence when it
@@ -1332,10 +1342,14 @@ def chart_cohort_profile(S, R, path):
     defs = R.defs(baseline=False) + [R.cohort_rule('short')]
     drawn = cc[cc.issue_key.isin(keys)]
     too_new = 'position' in drawn and drawn.position.eq('too_new').any()
+    held = 'not_tested_reason' in drawn and drawn.not_tested_reason.fillna('').astype(str).str.startswith(
+        'possible taxonomy change').any()                   # cohorts.taxonomy_reasons: a renamed or split Category
     notes = [('Labels at the markers: the cohort rate over the rest of the fleet. ' if 'stands_out_higher' in present
-              or 'stands_out_lower' in present else '') + 'Not tested: too few tickets, machines or accounts, or too '
-             'few machines to compare with' + ('; the newest cohorts are still filling up and are not compared.'
-                                                if too_new else '.'), R.ci_note(), 'Source: cohort_contrasts.csv.']
+              or 'stands_out_lower' in present else '') + 'Not tested: too few tickets, machines or accounts, '
+             + ('too few machines to compare with, or a possible taxonomy change (a renamed, split or unmapped '
+                'Category)' if held else 'or too few machines to compare with')
+             + ('; the newest cohorts are still filling up and are not compared.' if too_new else '.'),
+             R.ci_note(), 'Source: cohort_contrasts.csv.']
     _frame(S, fig, title, sub, notes, defs)
     _cohort_ticks(shown[0], order, axes=tuple(shown[1:]))
     S.save(fig, path)
@@ -1822,13 +1836,14 @@ def _write_html(R, charts, path):
             rows = []
             own = any(R.row_window(r) != R.window_text for r in R.stands.itertuples())   # a shorter issue window
             for r in R.stands.itertuples():
-                def _r(v, a, b):
+                def _ratio_ci(v, a, b):
                     return f'{v:.1f}x ({a:.1f} to {b:.1f})' if _finite(v) else 'n/a'
                 rows.append([r.issue, r.install_cohort] + ([R.row_window(r)] if own else [])
                             + [f'{r.rate_per_100:.2f}', f'{r.rate_rest:.2f}',
-                               _r(r.crude_ratio, r.crude_lo, r.crude_hi), _r(r.newer_ratio, r.newer_lo, r.newer_hi),
-                               _r(r.older_ratio, r.older_lo, r.older_hi),
-                               _r(r.same_age_ratio, r.same_age_lo, r.same_age_hi),
+                               _ratio_ci(r.crude_ratio, r.crude_lo, r.crude_hi),
+                               _ratio_ci(r.newer_ratio, r.newer_lo, r.newer_hi),
+                               _ratio_ci(r.older_ratio, r.older_lo, r.older_hi),
+                               _ratio_ci(r.same_age_ratio, r.same_age_lo, r.same_age_hi),
                                f'{int(r.machines):,}' if _finite(r.machines) else '', _text(r.top_models),
                                'yes' if bool(r.persisting) else 'no'])
             parts.append(_html_table(['Issue', 'Install cohort'] + (['Window'] if own else [])
@@ -1839,6 +1854,8 @@ def _write_html(R, charts, path):
             parts.append(f'<p>No install cohort stands out over {_e(R.window_phrase())}.</p>')
         else:
             parts.append('<p>Install cohorts were not compared.</p>')
+        if R.broken_series_text():
+            parts.append(f'<p class="muted">{_e(R.broken_series_text())}</p>')
         parts.append('</section>')
         # watch list
         parts += ['<section id="watch">', '<h2>Watch list</h2>',

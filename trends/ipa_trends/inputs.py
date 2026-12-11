@@ -10,7 +10,9 @@ dropped. Messages give codes, counts, column names and Excel row numbers, never 
 The ticket table runs the copied CASE_VIEWS (Zac's unplanned-ticket definition) verbatim in an in-memory SQLite
 database, then the copied monitoring rule and request-type mapping. Trouble Codes reach the views as IPA classifies
 them: TROUBLE_CODE_ALIASES first, then a planned-work code written another way ('Preventive Maintenance') is read as
-the code the views name (W28), so a respelt code cannot turn planned work into unplanned tickets.
+the code the views name (W28), so a respelt code cannot turn planned work into unplanned tickets. Categories likewise:
+CATEGORY_ALIASES first, then a Category the views exclude written another way ('Canceled Request') is read as the
+Category they name (W28).
 """
 import datetime as dt
 import difflib
@@ -53,6 +55,10 @@ KNOWN_RECORD_TYPES = ('scrubEx / SD Case', 'alEx Case', 'General Case', 'ScrubBa
 EXCLUDED_GROUPS = ('Planned work', 'Cancelled request', 'Duplicate case')          # CASE_VIEWS' service_cases
 # the planned-work Trouble Codes, read from the verbatim CASE_VIEWS ('Preventative Maintenance', 'Installation')
 PLANNED_CODES = tuple(re.findall(r"'([^']*)'", re.search(r'trouble_code IN \(([^)]*)\)', C.CASE_VIEWS).group(1)))
+# the Categories it excludes, read from it the same way: those whose service group service_cases leaves out
+# ('Cancelled Request', 'Duplicate Case')
+EXCLUDED_CATEGORIES = tuple(cat for cat, group in re.findall(r"WHEN category='([^']*)' THEN '([^']*)'", C.CASE_VIEWS)
+                            if group in EXCLUDED_GROUPS)
 UNMAPPED = 'Unmapped'
 NO_ACCOUNT = '[no account]'
 UNKNOWN = 'Unknown'
@@ -416,24 +422,67 @@ def to_eastern(ts, tz, warn):
 
 # ------------------------------------------------------------------------------------------------ tickets
 def code_key(code):
-    """A Trouble Code without its spelling: case-folded, punctuation and spacing removed, and 'preventative' read as
-    'preventive' (IPA's planned-work code is written both ways)."""
-    return re.sub(r'[\W_]+', '', str(code).casefold()).replace('preventative', 'preventive')
+    """A Trouble Code or Category without its spelling: case-folded, punctuation and spacing removed, 'preventative'
+    read as 'preventive' and 'canceled' as 'cancelled' (IPA's planned-work code is written both ways, and so is
+    cancelled in US and British spelling)."""
+    return re.sub(r'[\W_]+', '', str(code).casefold()).replace('preventative', 'preventive') \
+        .replace('canceled', 'cancelled')
 
 
 PLANNED_KEYS = {code_key(c): c for c in PLANNED_CODES}
+EXCLUDED_CATEGORY_KEYS = {code_key(c): c for c in EXCLUDED_CATEGORIES}
 
 
-def normalise_planned_codes(codes):
-    """Trouble Codes that differ from a planned-work code of CASE_VIEWS only in case, punctuation, spacing or
-    'preventive' for 'preventative' ('Preventive Maintenance', 'INSTALLATION') are rewritten to that code, so the
-    verbatim views count them as planned work: otherwise a respelt code would turn planned work into unplanned
-    tickets. Returns (codes, the written code of each rewritten row, None elsewhere)."""
-    written = pd.Series(None, index=codes.index, dtype=object)
-    target = codes.map(lambda c: PLANNED_KEYS.get(code_key(c)) if c is not None else None)
-    hit = target.notna() & (codes != target)
-    written[hit] = codes[hit]
-    return codes.where(~hit, target), written
+def respell(values, keys):
+    """Values that differ from one of `keys`' values only in spelling (code_key) are rewritten to that value: a
+    planned-work Trouble Code of CASE_VIEWS ('Preventive Maintenance', 'INSTALLATION') with PLANNED_KEYS, so the
+    verbatim views count it as planned work (otherwise a respelt code would turn planned work into unplanned tickets),
+    and a Category they exclude ('Canceled Request', 'Duplicate case') with EXCLUDED_CATEGORY_KEYS. Returns (values,
+    mask of the rewritten rows)."""
+    target = values.map(lambda v: keys.get(code_key(v)) if isinstance(v, str) else None)
+    hit = (target.notna() & (values != target)).fillna(False).astype(bool)
+    return values.where(~hit, target), hit
+
+
+def _changed(before, after):
+    """Rows whose value an alias changed (blanks equal blanks)."""
+    same = (before == after).fillna(False).astype(bool) | (before.isna() & after.isna())
+    return ~same
+
+
+def shown(text):
+    """A written form with every character that does not show written out as \\uXXXX (a non-breaking or zero-width
+    space, a tab, and a space at either end or next to another space), so that W28 shows how a form differs from the
+    value it is read as."""
+    s = str(text)
+
+    def hidden(i, ch):
+        if not ch.isprintable() or (ch.isspace() and ch != ' '):
+            return True
+        return ch == ' ' and (i in (0, len(s) - 1) or s[i - 1].isspace() or s[i + 1].isspace())
+    return ''.join((f'\\u{ord(ch):04x}' if ord(ch) <= 0xFFFF else f'\\U{ord(ch):08x}') if hidden(i, ch) else ch
+                   for i, ch in enumerate(s))
+
+
+def read_as(written, value, n=None, under=None):
+    """"'<written>' read as '<value>'" for a W28 message, invisible characters shown (shown()), with the Trouble Code
+    of the rows (`under`) and their count."""
+    code = f' (Trouble Code {shown(under)})' if under is not None else ''
+    return f"'{shown(written)}'{code} read as '{shown(value)}'" + (f': {n}' if n is not None else '')
+
+
+def respelling_note(written, final, rows, what, kept_as, under=None):
+    """W28's part for `rows`: how many tickets have `what` written another way, each written form with the value it is
+    read as (and the Trouble Code, `under`), most tickets first; '' without such rows."""
+    if not rows.any():
+        return ''
+    cols = {'w': written[rows].astype(str), 'v': final[rows].astype(str)}
+    if under is not None:
+        cols['u'] = under[rows].fillna(FU.BLANK).astype(str)
+    counts = pd.DataFrame(cols).value_counts()
+    forms = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
+    return (f'{int(rows.sum())} ticket(s) {what} (' + '; '.join(
+        read_as(k[0], k[1], n, k[2] if under is not None else None) for k, n in forms) + f'); {kept_as}')
 
 
 def load_reference(params):
@@ -489,14 +538,19 @@ def build_tickets(frame, meta, params, warn):
                      ('Trouble Code Category', 'category'), ('Trouble Code Sub Category', 'subcategory'),
                      ('Model #', 'model_ticket')):
         t[new] = frame[col].map(C.clean) if col in frame else None
+    # Trouble Codes and Categories are read as IPA classifies them before the verbatim views see them: the aliases
+    # first (a renamed code or Category), then a planned-work code or an excluded Category written another way is read
+    # as the one the views name. W28 reports both, from the forms the export writes.
+    written = pd.DataFrame({'code': t.trouble_code, 'cat': t.category}, index=t.index).astype(object)
     if params.CATEGORY_ALIASES:
         t['category'] = t.category.map(lambda c: params.CATEGORY_ALIASES.get(c, c) if c is not None else None)
-    # Trouble Codes are read as IPA classifies them before the verbatim views see them: TROUBLE_CODE_ALIASES first
-    # (a renamed code), then a respelt planned-work code is read as that code
     if params.TROUBLE_CODE_ALIASES:
         t['trouble_code'] = t.trouble_code.map(lambda c: params.TROUBLE_CODE_ALIASES.get(c, c) if c is not None
                                                else None)
-    t['trouble_code'], respelt = normalise_planned_codes(t.trouble_code)
+    written['code_aliased'] = _changed(written.code, t.trouble_code)
+    written['cat_aliased'] = _changed(written.cat, t.category)
+    t['trouble_code'], written['code_respelt'] = respell(t.trouble_code, PLANNED_KEYS)
+    t['category'], written['cat_respelt'] = respell(t.category, EXCLUDED_CATEGORY_KEYS)
     t['monitoring'] = frame['Trouble Reported'].map(F.monitoring_template).astype(bool)
 
     opened, dfacts = parse_dates(frame['Date/Time Opened'], 'Date/Time Opened', 'case export', params.DATE_FORMAT,
@@ -542,14 +596,7 @@ def build_tickets(frame, meta, params, warn):
         n_drop = int(t.case_number.duplicated().sum())
         t = t[~t.case_number.duplicated()].copy()
         warn.add('W16', f'case export: {n_drop} identical duplicate row(s) were dropped')
-    respelt = respelt.reindex(t.index).dropna()
-    if len(respelt):
-        forms = pd.DataFrame({'written': respelt, 'code': t.trouble_code[respelt.index]}).value_counts()
-        forms = sorted(forms.items(), key=lambda kv: (-kv[1], kv[0]))
-        warn.add('W28', f'case export: {len(respelt)} ticket(s) have a planned-work Trouble Code written another way '
-                        '(' + '; '.join(f"'{w}' read as '{c}': {n}" for (w, c), n in forms) + '); they count as '
-                        'planned work, as the code they stand for',
-                 'none needed; a renamed code that no spelling rule recognises can be mapped in TROUBLE_CODE_ALIASES')
+    written = written.loc[t.index]
 
     # Zac's service_group and the unplanned population, by the verbatim views
     conn = sqlite3.connect(':memory:')
@@ -566,11 +613,34 @@ def build_tickets(frame, meta, params, warn):
     t['service_group'] = sg.service_group.to_numpy()
     t['unplanned'] = ~t.service_group.isin(EXCLUDED_GROUPS)
     assert int(t.unplanned.sum()) == n_unplanned_view
+    # W28: rows read through the spelling rule (as the export writes them), and rows an alias moved there, apart
+    by_category = t.category.isin(EXCLUDED_CATEGORIES) & (t.service_group != 'Planned work')
+    moved = {'code_respelt': written.code_respelt & ~written.code_aliased,
+             'code_aliased': written.code_aliased & t.trouble_code.isin(PLANNED_CODES),
+             'cat_respelt': written.cat_respelt & ~written.cat_aliased & by_category,
+             'cat_aliased': written.cat_aliased & by_category}
+    notes = [respelling_note(written.code, t.trouble_code, moved['code_respelt'],
+                             'have a planned-work Trouble Code written another way',
+                             'they count as planned work, as the code they stand for'),
+             respelling_note(written.cat, t.category, moved['cat_respelt'],
+                             'have a Category that CASE_VIEWS excludes written another way',
+                             'they are left out, as the Category they stand for', under=written.code),
+             respelling_note(written.code, t.trouble_code, moved['code_aliased'],
+                             'have a Trouble Code that TROUBLE_CODE_ALIASES maps to a planned-work code',
+                             'they count as planned work'),
+             respelling_note(written.cat, t.category, moved['cat_aliased'],
+                             'have a Category that CATEGORY_ALIASES maps to one CASE_VIEWS excludes', 'they are left out',
+                             under=written.code)]
+    if any(notes):
+        warn.add('W28', 'case export: ' + '; '.join(n for n in notes if n),
+                 'none needed; a renamed Trouble Code or Category that no spelling rule recognises can be mapped in '
+                 'TROUBLE_CODE_ALIASES or CATEGORY_ALIASES')
     t['is_open'] = ~t.status.isin(CLOSED_STATUSES)
     unknown_status = ~t.status.isin(CLOSED_STATUSES + OPEN_STATUSES)
     if unknown_status.any():
         warn.add('W09', f'case export: {int(unknown_status.sum())} ticket(s) have a Status outside the known values; '
-                        'they are treated as open', 'tell the MIT team or IPA analytics if a new status was added')
+                        'they are treated as open',
+                 'tell IPA analytics, or whoever maintains this package, if a new status was added')
     unknown_rt = ~t.record_type.isin(KNOWN_RECORD_TYPES)
     if unknown_rt.any():
         n = int(unknown_rt.sum())
@@ -584,6 +654,8 @@ def build_tickets(frame, meta, params, warn):
     lut = set(zip(ref.trouble_code, ref.category))
     tc, cat = t.trouble_code.fillna(FU.BLANK), t.category.fillna(FU.BLANK)
     t['unmapped'] = [k not in lut for k in zip(tc, cat)]
+    # a Trouble Code the reference (REQUEST_TYPES_LOCAL included) does not know: a renamed code, possibly planned work
+    t['unknown_code'] = ~tc.isin(set(ref.trouble_code)).to_numpy(bool)
     work = t[['trouble_code', 'category', 'monitoring']].copy()
     labels = FU.assign_request_types(work, ref)
     t['cgroup'], t['group'], t['ctype'] = work.cgroup, work.group, work.ctype
@@ -595,10 +667,13 @@ def build_tickets(frame, meta, params, warn):
         t.loc[sep & ~t.monitoring, 'group'] = UNMAPPED
     combos = unmapped_combinations(t[t.unplanned])
     if len(combos):
+        unknown = int((t.unplanned & t.unmapped & t.unknown_code).sum())
         warn.add('W04', f'{int(combos.tickets.sum())} unplanned ticket(s) in {len(combos)} Trouble Code x Category '
-                        'combination(s) are not in the request-type reference (see unmapped.csv); groups they '
-                        'affect may go untested',
-                 'a renamed or split Category: map each new name to the old name in CATEGORY_ALIASES so its series '
+                        'combination(s) are not in the request-type reference (see unmapped.csv)'
+                        + (f', {unknown} of them under a Trouble Code it does not know' if unknown else '')
+                        + '; groups they affect may go untested',
+                 ('a renamed Trouble Code: map it to the old one in TROUBLE_CODE_ALIASES; ' if unknown else '')
+                 + 'a renamed or split Category: map each new name to the old name in CATEGORY_ALIASES so its series '
                  'continues; use REQUEST_TYPES_LOCAL only for genuinely new combinations')
     code_groups = ref.groupby('trouble_code').group.agg(lambda s: sorted(set(s))).to_dict()
     meta['content_fingerprint'] = fingerprint(t[['case_number', 'account', 'serial', 'opened_at', 'record_type',
@@ -607,7 +682,10 @@ def build_tickets(frame, meta, params, warn):
              'cancelled': int((t.service_group == 'Cancelled request').sum()),
              'duplicate': int((t.service_group == 'Duplicate case').sum()), 'unplanned': int(t.unplanned.sum()),
              'monitoring_all_rows': int(t.monitoring.sum()), 'opened_text_values': dfacts['text_values'],
-             'planned_codes_respelt': len(respelt),
+             'planned_codes_respelt': int(moved['code_respelt'].sum()),
+             'planned_codes_aliased': int(moved['code_aliased'].sum()),
+             'excluded_categories_respelt': int(moved['cat_respelt'].sum()),
+             'excluded_categories_aliased': int(moved['cat_aliased'].sum()),
              'unmapped_tickets': int(combos.tickets.sum()) if len(combos) else 0,
              'unmapped_combinations': len(combos), 'request_types_hash': FU.request_types_hash(REFERENCE)}
     return t.reset_index(), combos, code_groups, facts, all_accounts

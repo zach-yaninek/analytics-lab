@@ -21,6 +21,7 @@ import platform
 import re
 import secrets
 import shutil
+import stat
 import tempfile
 import time
 from pathlib import Path
@@ -170,6 +171,9 @@ def _write_csv(df, path):
 RETRY_WAITS = (0.25, 0.5, 1, 2, 4)     # seconds between tries while Excel or OneDrive holds a file or folder
 LOCKED = 'it is probably open in Excel, locked by OneDrive or read-only'
 LOCKED_IN = 'a file in it is probably open in Excel, locked by OneDrive or read-only'
+# what a shared OUTPUT_DIR on Linux or macOS needs, so that one user's run can replace what another user's run wrote
+SHARED = ('everyone who publishes to one OUTPUT_DIR needs write access to it and to the folders runs create there (one '
+          'group, with umask 002 or default ACLs: README, Outputs)')
 LOCK_NAME = '.publish.lock'          # one publication at a time per OUTPUT_DIR: an OS lock on this file, never deleted
 LOCK_WAIT_SECONDS = 600              # how long a run waits for another run's publication to finish
 LOCK_POLL_SECONDS = 0.5
@@ -179,6 +183,41 @@ def _why(e, locked=LOCKED):
     """Why writing to OUTPUT_DIR failed, for an E30 message: a lock for PermissionError (Windows reports a file open in
     Excel that way), else the system's reason (e.g. no space left on device), never a path."""
     return locked if isinstance(e, PermissionError) else (getattr(e, 'strerror', None) or type(e).__name__)
+
+
+_EUID = getattr(os, 'geteuid', None)          # this process's user account (POSIX); None on Windows
+
+
+def _foreign(path, output_dir):
+    """For an E30 message on Linux or macOS: when `path`, or the nearest folder above it that exists, belongs to
+    another user account (on a shared OUTPUT_DIR, a folder another user's run created), its name relative to
+    OUTPUT_DIR ('runs/', 'latest/', 'OUTPUT_DIR'); else None, and always None on Windows and for root."""
+    if _EUID is None or _EUID() == 0:
+        return None
+    p = Path(path)
+    while not os.path.lexists(p) and p.parent != p:
+        p = p.parent
+    try:
+        if os.stat(p).st_uid == _EUID():               # through a symlink: an OUTPUT_DIR may be one, whose owner
+            return None                                # is the account that made the link, not the folder's
+        rel = p.relative_to(output_dir).as_posix()
+    except OSError:
+        return None
+    except ValueError:
+        return 'a folder above OUTPUT_DIR'
+    return 'OUTPUT_DIR' if rel == '.' else rel + '/'
+
+
+def _sticky(folder):
+    """On Linux or macOS: True when `folder` (OUTPUT_DIR) has the sticky bit (chmod +t) and another user account owns
+    it, so this account may move or delete only what it created there; always False on Windows and for root."""
+    if _EUID is None or _EUID() == 0:
+        return False
+    try:
+        st = os.stat(folder)
+    except OSError:
+        return False
+    return bool(st.st_mode & stat.S_ISVTX) and st.st_uid != _EUID()
 
 
 def _retry(action):
@@ -276,7 +315,7 @@ def publish(result, private, P, out=print, staging=None):
         hits.update(PRIV.scan_texts(FX.json_strings(manifest), real, 'manifest'))
         hits.update(PRIV.scan_texts(texts, real, 'report and charts'))
         manifest['privacy'] = {'tables_scanned': len(tables), 'texts_scanned': len(texts),
-                               'hits': int(sum(hits.values()))}
+                               'hits': int(sum(hits.values())), 'account_names_left_out': real.get('left_out', {})}
         if hits:
             raise PrivacyError('P01', f'the privacy scan found real identifiers in {len(hits)} output field(s): '
                                       f'{sorted(hits)}; nothing was published',
@@ -296,7 +335,7 @@ def publish(result, private, P, out=print, staging=None):
             out(f'Prepared run {run_id}; it is published to {run_dir}' + (' and latest/' if latest else '')
                 + ' once the executed notebook has passed the privacy scan')
             return {**paths, 'staged': stage}
-        place_run(stage, P.output_dir, run_id, latest=latest)
+        place_run(stage, P.output_dir, run_id, latest=latest, out=out)
         out(f'Published run {run_id} to {run_dir}' + (' and latest/' if latest else f' ({note})'))
         return paths
     finally:
@@ -327,18 +366,35 @@ def next_run_after(summary, P):
     return (summary.get('next_runs') or [{}])[0].get('due')
 
 
-def place_run(stage, output_dir, run_id, latest=True):
+def place_run(stage, output_dir, run_id, latest=True, out=print):
     """Publish a staged run: copy it into OUTPUT_DIR/runs/<run_id>/ (fixed order, manifest last) and, unless it is
-    a back-run (latest=False), replace OUTPUT_DIR/latest/ with it as a whole. Returns the run folder.
-    Raises OutputError E31 (OUTPUT_DIR inside a git work tree that does not ignore it) or E30 (a locked file or
-    folder, or OUTPUT_DIR cannot be written), whose message says what was and was not changed."""
+    a back-run (latest=False), replace OUTPUT_DIR/latest/ with it as a whole. Returns the run folder. An earlier
+    run's copy of latest/ that cannot be deleted (latest.old-<id>/, latest.new-<id>/) is left in place and named in a
+    note through out(), unless another run has deleted it by then. Raises OutputError E31 (OUTPUT_DIR inside a git work
+    tree that does not ignore it) or E30 (a locked file or folder, or a folder this account may not write), whose
+    message says what was and was not changed."""
     output_dir = Path(output_dir)
     _guard_git(output_dir)
     run_dir = output_dir / 'runs' / run_id
     with _publish_lock(output_dir):            # two runs at once would interleave their copies into latest/
-        _place(stage, run_dir, f'runs/{run_id}')
-        if latest:
-            _swap_in(stage, output_dir / 'latest', run_id)
+        _place(stage, run_dir, f'runs/{run_id}', output_dir)
+        left = _swap_in(stage, output_dir / 'latest', run_id) if latest else []
+    for name, kind in left:                    # judged while the lock was held; the lock is released now
+        if not os.path.lexists(output_dir / name):       # a run that came after has deleted it
+            continue
+        if kind == 'sticky':
+            out(f"Note: {name}/, an earlier run's copy of latest/, could not be deleted: it belongs to another user "
+                "account, and OUTPUT_DIR has the sticky bit (chmod +t), so only that account (or OUTPUT_DIR's owner) "
+                'may delete it. latest/ was updated all the same. That account (or an administrator) can delete it; '
+                'so that runs can clean up after each other, clear the sticky bit (chmod -t OUTPUT_DIR; README, '
+                'Outputs).')
+        elif kind == 'foreign':
+            out(f"Note: {name}/, an earlier run's copy of latest/, could not be deleted: it belongs to another user "
+                f'account. latest/ was updated all the same. That account (or an administrator) can delete it; so '
+                f'that runs can clean up after each other, {SHARED}.')
+        else:
+            out(f"Note: {name}/, an earlier run's copy of latest/, could not be deleted ({LOCKED_IN}). latest/ was "
+                'updated all the same; a later run deletes it once it is free.')
     return run_dir
 
 
@@ -350,14 +406,39 @@ def _publish_lock(output_dir):
     lock when the run ends, however it ends, so a lock file left behind never blocks a later run, and the file itself
     is never deleted: two runs that each found a lock file left by a run that stopped could otherwise both delete it,
     one of them after the other had taken it, and publish at the same time. The lock belongs to the open file, so two
-    runs in one process (two threads) exclude each other too."""
+    runs in one process (two threads) exclude each other too. Since the file stays, it is created readable and
+    writable by everyone the umask allows, and a run that may not write it (another user created it) opens it
+    read-only, which the OS lock accepts: users who share an OUTPUT_DIR take turns like one user's runs. An OUTPUT_DIR
+    that another user account owns and this one may not write, or a folder above it that this one may not open (or,
+    when OUTPUT_DIR is missing, write), stops the run with an E30 that names it, never Excel."""
     lock = output_dir / LOCK_NAME
     try:
         output_dir.mkdir(parents=True, exist_ok=True)
-        fd = _retry(lambda: os.open(lock, os.O_RDWR | os.O_CREAT | getattr(os, 'O_BINARY', 0), 0o600))
+        fd, writable = _retry(lambda: _open_lock(lock))
     except OSError as e:
-        raise OutputError('E30', f'could not create {LOCK_NAME} in OUTPUT_DIR: {_why(e)}. This run was not '
-                                 'published and latest/ was not changed',
+        if isinstance(e, PermissionError) and os.path.lexists(lock):      # there, but this run may not even read it
+            raise OutputError('E30', f'could not open {LOCK_NAME} in OUTPUT_DIR: it may belong to another user. '
+                                     'This run was not published and latest/ was not changed',
+                              f'everyone who publishes to this OUTPUT_DIR needs read access to {LOCK_NAME}: ask its '
+                              'owner to give it, then run again') from None
+        made = os.path.isdir(output_dir)               # else creating OUTPUT_DIR itself failed (never raises)
+        what = f'{LOCK_NAME} in OUTPUT_DIR' if made else 'OUTPUT_DIR'
+        owner = _foreign(lock, output_dir) if isinstance(e, PermissionError) else None
+        if owner == 'a folder above OUTPUT_DIR':      # missing, or below a folder this account may not open
+            raise OutputError('E30', 'could not reach or create OUTPUT_DIR: a folder above OUTPUT_DIR belongs to '
+                                     'another user account, and this one may not open it or write to it. This run '
+                                     'was not published and latest/ was not changed',
+                              'everyone who publishes to one OUTPUT_DIR needs to open every folder above it, and '
+                              'write access to OUTPUT_DIR and to the folders runs create there (one group, with umask '
+                              '002 or default ACLs: README, Outputs); or publish from that account, or use an '
+                              'OUTPUT_DIR of your own; then run again') from None
+        if owner:                                      # Linux, macOS: OUTPUT_DIR is another account's
+            raise OutputError('E30', f'could not create {what}: {owner} belongs to another user account, and this one '
+                                     'may not write to it. This run was not published and latest/ was not changed',
+                              f'{SHARED}; or publish from that account, or use an OUTPUT_DIR of your own; then run '
+                              'again') from None
+        raise OutputError('E30', f'could not create {what}: {_why(e, LOCKED if made else "permission denied")}. This '
+                                 'run was not published and latest/ was not changed',
                           'check that OUTPUT_DIR can be written (free space, permissions) and run again') from None
     try:
         start = time.monotonic()
@@ -366,10 +447,13 @@ def _publish_lock(output_dir):
                 if _os_lock(fd):
                     break
             except OSError as e:                       # the file system offers no locks (some network shares)
-                raise OutputError('E30', f'could not lock {LOCK_NAME} in OUTPUT_DIR: {_why(e)}. This run was not '
+                ro = '' if writable else (' (this run may only read it, perhaps because another user created it, '
+                                          'and some network drives lock only a file that a run may write)')
+                raise OutputError('E30', f'could not lock {LOCK_NAME} in OUTPUT_DIR: {_why(e)}{ro}. This run was not '
                                          'published and latest/ was not changed',
-                                  'set OUTPUT_DIR to a folder on a local or network drive that supports file locks, '
-                                  'and run again') from None
+                                  'set OUTPUT_DIR to a folder on a local or network drive that supports file locks'
+                                  + ('' if writable else f', or give everyone who publishes there write access to '
+                                                         f'{LOCK_NAME}') + ', and run again') from None
             if time.monotonic() - start >= LOCK_WAIT_SECONDS:
                 raise OutputError('E30', f'another run is still publishing to OUTPUT_DIR: this run waited '
                                          f'{LOCK_WAIT_SECONDS / 60:g} minutes for its lock ({LOCK_NAME}), so it was '
@@ -384,6 +468,21 @@ def _publish_lock(output_dir):
                 _os_unlock(fd)
     finally:
         os.close(fd)
+
+
+def _open_lock(lock):
+    """Open the lock file, creating it readable and writable by everyone the umask allows (mode 0o666): read-write,
+    or read-only when read-write is refused, as for a file another user created (flock, and msvcrt.locking on
+    Windows, need read access only). Returns (fd, writable). Raises OSError: PermissionError when the file cannot be
+    created (OUTPUT_DIR cannot be written) or read."""
+    binary = getattr(os, 'O_BINARY', 0)
+    try:
+        return os.open(lock, os.O_RDWR | os.O_CREAT | binary, 0o666), True
+    except PermissionError as e:
+        try:
+            return os.open(lock, os.O_RDONLY | binary), False
+        except FileNotFoundError:                      # not there, and OUTPUT_DIR cannot be written: say so
+            raise e from None
 
 
 def _os_lock(fd):
@@ -411,18 +510,63 @@ def _os_unlock(fd):
         msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
 
 
-def _place(stage, target, label):
+def _place(stage, target, label, output_dir):
     """Copy a staged run into `target` file by file (fixed order, manifest last), keeping files that are not part
-    of it (an executed notebook saved there by an earlier run with the same run_id, which holds the same numbers)."""
+    of it (an executed notebook saved there by an earlier run with the same run_id, which holds the same numbers).
+    On a shared OUTPUT_DIR, a folder that another user account owns and this one may not write (runs/, or the run
+    folder of that account's run with the same id) stops the run with an E30 that names it, never Excel."""
+    try:
+        _retry(lambda: target.mkdir(parents=True, exist_ok=True))
+    except OSError as e:
+        owner = _foreign(target, output_dir) if isinstance(e, PermissionError) else None
+        raise OutputError('E30', f'could not create {label}/: '
+                          + (f'{owner} belongs to another user account, and this one may not write to it' if owner
+                             else _why(e, 'permission denied'))
+                          + '. This run was not published and latest/ was not changed',
+                          f'{SHARED}; or publish from that account, or use an OUTPUT_DIR of your own; then run again'
+                          if owner else 'check that OUTPUT_DIR can be written (free space, permissions) and run '
+                                        'again') from None
     for p in _staged_files(stage):
         rel = p.relative_to(stage)
         try:
             _atomic_copy(p, target / rel)
         except OSError as e:
+            owner = _foreign((target / rel).parent, output_dir) if isinstance(e, PermissionError) else None
+            if owner:
+                raise OutputError('E30', f'could not replace {label}/{rel.as_posix()}: {owner} belongs to another user '
+                                         'account (whose run had the same id: the same inputs and parameters), and '
+                                         'this one may not change it. latest/ was not updated',
+                                  f'{SHARED}; or publish from that account; then run again') from None
             raise OutputError('E30', f'could not replace {label}/{rel.as_posix()}: {_why(e)}. latest/ was not '
                                      f'updated, and {label}/ is incomplete until a run succeeds',
                               'close the file and run again' if isinstance(e, PermissionError) else
                               'check that OUTPUT_DIR can be written (free space, permissions) and run again') from None
+
+
+def _copies(target, *kinds):
+    """Earlier runs' copies of `target` (latest/) beside it, of the given kinds ('new', 'old'): only the names this
+    package writes (latest.new-<pid>-<6 hex digits>/, latest.old-...), never a folder named otherwise, such as a copy
+    of latest/ kept by hand (latest.old/, latest.new_backup/)."""
+    own = re.compile(re.escape(target.name) + r'\.(' + '|'.join(kinds) + r')-\d+-[0-9a-f]{6}')
+    return sorted(d for d in target.parent.glob(target.name + '.*') if own.fullmatch(d.name) and d.is_dir())
+
+
+def _left_kind(folder):
+    """Why an earlier run's copy of latest/ that is still there could not be deleted, from its own owner, judged while
+    the publication lock is held (no other run can delete it meanwhile): 'sticky' when another user account owns it,
+    nothing is left in it and OUTPUT_DIR has the sticky bit (only removing the folder itself was refused), 'foreign'
+    when another account owns it, else 'locked' (a file in it is open, or read-only). None when it is gone."""
+    try:
+        uid = folder.lstat().st_uid
+    except OSError:
+        return None
+    if _EUID is None or _EUID() == 0 or uid == _EUID():
+        return 'locked'
+    try:
+        empty = not any(folder.iterdir())
+    except OSError:
+        empty = False
+    return 'sticky' if empty and _sticky(folder.parent) else 'foreign'
 
 
 def _swap_in(stage, target, run_id):
@@ -431,10 +575,14 @@ def _swap_in(stage, target, run_id):
     The copy, all but manifest.json, goes to latest.new-<id>/ beside it (a name of this run's own; the caller holds
     the publication lock). os.replace onto an existing folder fails on Windows, so latest/ is first renamed aside to
     latest.old-<id>/, then latest.new-<id>/ is renamed to latest/ and the old copy deleted. manifest.json is copied
-    in last, as a new file, so a flow watching latest/manifest.json starts only once
-    the whole run is in place (a OneDrive or SharePoint folder rename keeps the files' modified times). On Windows a
-    file open in Excel (or held by OneDrive) makes renaming its folder fail: after the retries latest/ is put back as
-    it was and E30 says latest/ was not updated."""
+    in last, as a new file, so a flow watching latest/manifest.json starts only once the whole run is in place (a
+    OneDrive or SharePoint folder rename keeps the files' modified times). On Windows a file open in Excel (or held
+    by OneDrive) makes renaming its folder fail: after the retries latest/ is put back as it was and E30 says latest/
+    was not updated. Returns (name, why) for each earlier run's copy (latest.new-*/, latest.old-*/: only the names
+    this package writes) that could not be deleted, with why ('locked', 'foreign' or 'sticky': see _left_kind) judged
+    while the caller still holds the lock: a file in one is open, or, on a shared OUTPUT_DIR, another user account
+    owns it. They are left in place (their names never clash with this run's), and a later run deletes them once it
+    can."""
     token = f'{os.getpid()}-{secrets.token_hex(3)}'          # this run's own staging names
     new = target.with_name(f'{target.name}.new-{token}')
     old = target.with_name(f'{target.name}.old-{token}')
@@ -445,21 +593,20 @@ def _swap_in(stage, target, run_id):
         f'; this run is in runs/{run_id}/'
     # earlier runs' leftovers (the publication lock is held, so no other run is using them); without latest/, a
     # latest.old-.../ may be the only copy of the previous run, so it stays until this run's latest/ is in place
-    stale = sorted(target.parent.glob(target.name + '.new*')) + \
-        (sorted(target.parent.glob(target.name + '.old*')) if had else [])
-    for leftover in (d for d in stale if d.is_dir()):
-        if leftover.exists():
-            shutil.rmtree(leftover, ignore_errors=True)
-            if leftover.exists():
-                raise OutputError('E30', f'could not remove {leftover.name}/, left over from an earlier run: '
-                                         f'{LOCKED}. {kept}', f'close its files, delete {leftover.name}/ and run '
-                                                              'again')
+    for leftover in _copies(target, 'new', 'old') if had else _copies(target, 'new'):
+        shutil.rmtree(leftover, ignore_errors=True)            # one that stays is reported once latest/ is replaced
     try:
         new.mkdir(parents=True, exist_ok=True)
         for p in files:
             _atomic_copy(p, new / p.relative_to(stage))
     except OSError as e:
         shutil.rmtree(new, ignore_errors=True)
+        owner = _foreign(target.parent, target.parent) if isinstance(e, PermissionError) else None
+        if owner:
+            raise OutputError('E30', f'could not write {new.name}/ beside latest/: OUTPUT_DIR belongs to another user '
+                                     f'account, and this one may not write to it. {kept}',
+                              f'{SHARED}; or publish from that account, or use an OUTPUT_DIR of your own; then run '
+                              'again') from None
         raise OutputError('E30', f'could not write {new.name}/ beside latest/: {_why(e)}. {kept}',
                           'check that OUTPUT_DIR can be written (free space, permissions) and run again') from None
     moved = False
@@ -481,10 +628,22 @@ def _swap_in(stage, target, run_id):
             raise OutputError('E30', f'could not replace latest/: {_why(e, LOCKED_IN)}. latest/ is missing: the '
                                      f'previous run is in {old.name}/ and this run in runs/{run_id}/',
                               f'close the files, rename {old.name}/ to latest/ (or run again)') from None
+        if isinstance(e, PermissionError) and had and not moved and _foreign(target, target.parent) and \
+                _sticky(target.parent):              # renaming latest/ aside was refused: it is another account's
+            raise OutputError('E30', 'could not replace latest/: OUTPUT_DIR has the sticky bit (chmod +t), so only the '
+                                     "account that created latest/ (or OUTPUT_DIR's owner) may move it. " + kept,
+                              'clear the sticky bit (chmod -t OUTPUT_DIR; README, Outputs), or publish from that '
+                              'account; then run again') from None
+        if isinstance(e, PermissionError) and _foreign(target, target.parent):
+            raise OutputError('E30', f'could not replace latest/: it belongs to another user account, and this one may '
+                                     f'not move it. {kept}', f'{SHARED}; or publish from that account; then run '
+                                                             'again') from None
         raise OutputError('E30', f'could not replace latest/: {_why(e, LOCKED_IN)}. {kept}',
                           'close the files in latest/ and run again') from None
-    for previous in sorted(target.parent.glob(target.name + '.old*')):    # superseded by this run's latest/
-        shutil.rmtree(previous, ignore_errors=True)                       # a locked leftover goes next time
+    for previous in _copies(target, 'old'):                    # superseded by this run's latest/
+        shutil.rmtree(previous, ignore_errors=True)            # a locked leftover goes next time
+    left = [(d.name, _left_kind(d)) for d in _copies(target, 'new', 'old')]
+    left = [(name, kind) for name, kind in left if kind]
     if manifest is not None:
         try:
             _atomic_copy(manifest, target / 'manifest.json')
@@ -492,6 +651,7 @@ def _swap_in(stage, target, run_id):
             raise OutputError('E30', f'could not write latest/manifest.json: {_why(e)}. latest/ holds this run '
                                      f'without its manifest until a run succeeds; runs/{run_id}/ holds all of it',
                               'close the file and run again') from None
+    return left
 
 
 def record_failure(output_dir, error, files=None):
@@ -560,7 +720,7 @@ def _guard_git(output_dir):
 
 def _existing_parent(p):
     p = Path(p)
-    while not p.exists() and p != p.parent:
+    while not os.path.exists(p) and p != p.parent:    # Path.exists raises below a folder this account may not search
         p = p.parent
     return p
 

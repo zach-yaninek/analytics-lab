@@ -22,7 +22,7 @@ has already seen, and the engine reproduces its numbers (see *Reconciliation*).
 |---|---|
 | IPA analyst (Product & Customer Service analytics) | Exports two files each cycle, runs the notebook, reviews the result and sends it |
 | Distribution list | Reads `report.pdf` and the email summary; runs nothing |
-| Product Insights Dashboard | Reads `data/output/latest/*.csv`, refreshed by each run |
+| Product Insights Dashboard | Reads `data/output/latest/*.csv`, refreshed by each run that is ready to distribute |
 
 ## One-time setup (about 15 minutes)
 
@@ -147,7 +147,8 @@ Change only `RERUN_FREQUENCY`.
   never move between runs.
 - **Explicit periods** (a 4-4-5 calendar, say): set `PERIOD_EDGES` to the period edges. The wording then says
   'period' ('the previous four periods', 'Report (custom periods)'), and the baseline is the explicit periods that
-  start in the `BASELINE_MONTHS` (12) before the latest one, and at least the one just before it.
+  start in the `BASELINE_MONTHS` (12) before the latest one, and at least the one just before it. Edges that start
+  after the data begin or end before they end leave out the tickets and machine-months outside them (W25).
   `RERUN_FREQUENCY` still names the run and keys the dashboard. Runs with explicit edges name no next run, and
   `ipa-trends next-runs` lists `RERUN_FREQUENCY`'s periods, not the explicit ones.
 
@@ -190,7 +191,7 @@ column, or, for `\t` and `\n`, the path silently changes. Text holding a colon o
 | `LABEL_LAG_DAYS` | `14` | days after a period ends before it counts as final (Categories are filled at close) |
 | `MAX_OPEN_SHARE` | `0.02` | a period with more of its tickets still open stays provisional |
 | `MAX_BLANK_CATEGORY_SHARE` | `0.05` | above this share of blank Categories (or twice the typical share), issue-level comparisons skip the period |
-| `MAX_UNMAPPED_SHARE` | `0.05` | above this share of unmapped tickets, affected groups are not tested; above it in the whole latest period, no all-ticket test either (W04 then blocks distribution) |
+| `MAX_UNMAPPED_SHARE` | `0.05` | above this share of unmapped tickets, affected groups are not tested, nor is an all-ticket cell above it in the latest period or its baseline (for the fleet, W04 then blocks distribution) |
 
 **Back-runs.** `LATEST_PERIOD` reports an earlier final period as if it were the latest; take its label or start date
 (`period_key`) from `periods.csv`. The run goes to `runs/<run_id>/` only, so `latest/` and the dashboard keep the
@@ -222,16 +223,28 @@ notebook is filed under its own run.
 | `OUTPUT_DIR` | `'data/output'` | where runs are written (runs/<run_id>/ and latest/) |
 
 **A renamed or split Category** (W04 or W27): map each new name to the old one in `CATEGORY_ALIASES`, so the series
-and its tests continue. Adding the new names to `REQUEST_TYPES_LOCAL` instead would hold back the Category-level
-tests of that Trouble Code's groups until the whole baseline uses the new names. The install-cohort comparisons of
-those groups are held back the same way.
+and its tests continue. Until then, their tickets are unmapped: when they are more than `MAX_UNMAPPED_SHARE` of the
+fleet's unplanned tickets in the latest period, W04 blocks distribution, and the fleet's all-ticket change and the
+cohorts' all-ticket differences are not tested, as the run cannot rule out planned, cancelled or duplicate work
+recoded under the old Trouble Code with a new Category. While they are unmapped, the new names are not compared by
+install cohort once they are more than `MAX_UNMAPPED_SHARE` of their Trouble Code's tickets in the latest period.
+Adding the new names to `REQUEST_TYPES_LOCAL` instead would hold back the Category-level tests of that Trouble Code's
+groups until the whole baseline uses the new names. The install-cohort comparisons of those groups are held back only
+for the names that appeared or disappeared (W27 names them) and for a name whose series starts or stops within the
+cohort history (the report names those); their other Categories are still compared. A new name that takes over
+gradually, over several periods, escapes these checks, and the old name then reads as a fall (METHOD.md §8).
 
 **A renamed Trouble Code.** Planned work is recognised by its Trouble Code, so a renamed planned-work code would count
 planned work as unplanned tickets. A planned-work code written another way ('Preventive Maintenance' for 'Preventative
-Maintenance', or a different case, spacing or punctuation) is read as planned work, and W28 counts the rows. Any
-other renamed code is unmapped: map it to the old one in `TROUBLE_CODE_ALIASES`. Until then, when unmapped
-combinations exceed `MAX_UNMAPPED_SHARE` of the latest period's unplanned tickets, W04 blocks distribution and no
-all-ticket change or cohort difference is tested.
+Maintenance', or a different case, spacing or punctuation) is read as planned work, and W28 counts the rows. A
+Category that the copied views leave out, written another way ('Canceled Request' for 'Cancelled Request', or
+'Duplicate case'), is likewise read as that Category, so those cases stay out. Any other renamed code is unmapped: map
+it to the old one in `TROUBLE_CODE_ALIASES`. Until then, every all-ticket cell (the fleet's and each breakdown's)
+whose own unmapped tickets exceed `MAX_UNMAPPED_SHARE` of its unplanned tickets, in the latest period or in its
+baseline, is not tested, nor is a cohort's all-ticket comparison whose own unmapped tickets exceed it over its window:
+a rename on one model alone can stay under the share for the whole fleet and still hold back that model. When the
+fleet's own cell is held back (with `MODEL_FILTER`, the models it names), W04 blocks distribution, and the fleet's
+all-ticket change and the cohorts' all-ticket differences are not tested.
 
 **Breakdowns**
 
@@ -306,12 +319,20 @@ append**. Column types are in `schema.json`.
 | `manifest.json` | Parameters (absolute paths shortened to their last folder), input fingerprints, warnings, checks, privacy scan totals, `distribution_ready`, `replaces_latest` (false for a back-run and for a run not ready to distribute, with `latest_note` saying why), `next_run_after` (the next run's due date, after this export's date; null for back-runs and explicit `PERIOD_EDGES`) |
 | `executed_notebook.ipynb` | Only in `runs/<run_id>/` (or beside a failure record), and only with `--engine notebook`: the executed notebook, after its privacy scan, without the injected parameter values and without images, attachments or other formats the scan cannot read |
 
-`OUTPUT_DIR` also holds `failed/<stamp>/error.txt` for each run that stopped (see *When something is wrong*), the
-empty file `.publish.lock` and, for a moment while `latest/` is replaced, `latest.new-<id>/` or `latest.old-<id>/`.
-Only one run at a time copies into an `OUTPUT_DIR` (a scheduled run and a manual one, say): it holds an operating
-system lock on `.publish.lock`, and the other waits for it (up to 10 minutes, then E30 with nothing changed). The
-lock ends with the run that holds it, however that run ends, so a run that stopped never blocks the next one; leave
-the file in place.
+`OUTPUT_DIR` also holds `failed/<stamp>/error.txt` for each run that stopped (see *When something is wrong*), the empty
+file `.publish.lock` and, while `latest/` is replaced, `latest.new-<id>/` or `latest.old-<id>/`. One that a run cannot
+delete (a file in it is open, or another user account owns it) stays until a later run can delete it; the run names it
+in a note and replaces `latest/` all the same. Only one run at a time copies into an `OUTPUT_DIR` (a scheduled run and a
+manual one, say): it holds an operating system lock on `.publish.lock`, and the other waits for it (up to 10 minutes,
+then E30 with nothing changed). The lock ends with the run that holds it, however that run ends, so a run that stopped
+never blocks the next one; leave the file in place. Several user accounts can publish to one shared `OUTPUT_DIR` on
+Linux or macOS when each may open every folder above it and write what the others' runs create: give the folder one
+group (setgid, `chmod 2775`, with no sticky bit) and have everyone use umask 002, a scheduled job included (see
+*Scheduling*), or set default ACLs, also with no sticky bit (the lock file itself needs only read access). The sticky
+bit (`chmod +t`, a `t` or `T` at the end of the mode that `ls -ld` shows) lets only the account that created `latest/`
+(or the folder's owner) move it, so the other accounts' runs stop with an E30 that says so; `chmod -t OUTPUT_DIR` clears
+it. Otherwise a run stops with an E30 that names the folder another account owns (`runs/`, say, or a folder above
+`OUTPUT_DIR` that it may not open), or leaves a copy of `latest/` that only its owner can delete.
 
 ## Sharing
 
@@ -361,6 +382,15 @@ path inside `.venv`:
   0 7 * * * cd /path/to/trends && .venv/bin/ipa-trends run --params params/quarterly.yaml --only-if-new >> run.log 2>&1
   ```
 
+  A cron job does not use the umask set in your shell profile. For an `OUTPUT_DIR` shared with other user accounts
+  (see *Outputs*), set it at the start of the line, so that the job's runs create folders the others may change:
+
+  ```bash
+  0 7 * * * umask 002; cd /path/to/trends && .venv/bin/ipa-trends run --params params/quarterly.yaml --only-if-new >> run.log 2>&1
+  ```
+
+  For a systemd service, put `UMask=0002` under `[Service]`.
+
 A run that stops exits with a non-zero code (Task Scheduler shows it as the task's *Last Run Result*) and leaves
 `OUTPUT_DIR/failed/<stamp>/error.txt` (see *When something is wrong*). Git ignores `run.log`, which can name local
 folders.
@@ -369,7 +399,11 @@ With `--engine notebook`, `--only-if-new` compares the parameters the notebook w
 its parameters cell, overlaid with the parameter file and `--set`. So editing the cell, for example to
 `RERUN_FREQUENCY = 'monthly'`, counts as new. When the cell's values cannot be read without running the notebook (a
 value that is worked out rather than written out, such as `N_BOOT = 2 * 1000`, or a parameter set in another cell),
-the run is never skipped.
+the run is never skipped. The same holds when another cell runs a magic other than `%matplotlib`, `%load_ext`,
+`%autoreload` and `%config` (such as `%run params.py` or `%time`), or uses `exec`, `eval`, `globals`, `locals`,
+`vars`, `setattr`, `__import__` or `get_ipython`, `__main__` (`__main__.N_BOOT = 400`), `builtins`, a `__dict__` or a
+frame's globals, which can set a parameter without naming it. What a module the notebook imports does when it is
+loaded cannot be seen without running it.
 
 ## When something is wrong
 
@@ -411,7 +445,7 @@ the log cannot be written, E99 says so and still shows only the error's type.
 | E22 | Unknown, misspelt or wrong-case parameter, an invalid value, or a parameter file that is missing or not valid YAML or JSON | The message gives the right name (`RERUN_FREQUENCY`, not `rerun_frequency`) or value, or the file's line and column. In the notebook, after correcting a name, use Restart & Run All |
 | E24 | No reporting period overlaps the data | Check `PERIOD_EDGES` and the export dates |
 | E25 | `LATEST_PERIOD` is not a final period of this run, or `BASELINE_MONTHS` is shorter than a period | Use a label or start date (`period_key`) from `periods.csv`; leave `BASELINE_MONTHS` empty or make it longer |
-| E30 | `OUTPUT_DIR` could not be written: a file in `latest/` or `runs/<run_id>/` is open (Excel, OneDrive) or read-only, or the disk is full. `latest/` is replaced as a whole, so it normally still holds the previous run; the message says what was and was not updated (and, if `latest/` could not be put back, that the previous run is in `latest.old-<id>/`). Also when another run is still publishing to the same `OUTPUT_DIR` after 10 minutes (it holds the lock on `.publish.lock`), or when the drive cannot lock files | Close the file and run again; for the lock, wait for the other run to finish (its lock ends with it: do not delete `.publish.lock`); for a drive without file locks, use a local or network drive |
+| E30 | `OUTPUT_DIR` could not be written: a file in `latest/` or `runs/<run_id>/` is open (Excel, OneDrive) or read-only, or the disk is full. `latest/` is replaced as a whole, so it normally still holds the previous run; the message says what was and was not updated (and, if `latest/` could not be put back, that the previous run is in `latest.old-<id>/`). Also when another run is still publishing to the same `OUTPUT_DIR` after 10 minutes (it holds the lock on `.publish.lock`), when `.publish.lock` cannot be opened (it may belong to another user who has not given read access), or when the drive cannot lock files. On a shared `OUTPUT_DIR` (Linux, macOS), also when a folder another user account owns may not be written, or a folder above `OUTPUT_DIR` may not be opened (the message names it), and when `OUTPUT_DIR` has the sticky bit, which lets only the account that created `latest/` replace it | Close the file and run again; for the lock, wait for the other run to finish (its lock ends with it: do not delete `.publish.lock`); for a lock file another user owns, ask them to give everyone who publishes there read access to it; for a drive without file locks, use a local or network drive; for a folder another account owns, give everyone who publishes there one group with write access (umask 002 or default ACLs, and no sticky bit: see *Outputs*) and let them open every folder above `OUTPUT_DIR`, publish from that account, or use an `OUTPUT_DIR` of your own; for the sticky bit, clear it (`chmod -t OUTPUT_DIR`) or publish from the account that created `latest/` |
 | E31 | `OUTPUT_DIR` is inside a git repository and not ignored | Move it outside, or under `data/` |
 | C01 | A runtime check failed (numbers would not add up) | Send the code and manifest to the MIT team |
 | P01 | The privacy scan found a real identifier in an output (with `--engine notebook`, also in the executed notebook) | Send the field names (not the contents) to the MIT team; a model or Category word that equals a one-word city, location or note can be listed in `PRIVACY_ALLOW` |
@@ -421,7 +455,7 @@ the log cannot be written, E99 says so and still shows only the error's type.
 |---|---|
 | W01 | Tickets outside `DATA_START`..`DATA_END` were left out |
 | W03 | **Blocking.** A month inside the export's window has under 20% of the usual case rows, or none at all (incomplete export?). A first or last month counts when the window covers it whole (`DATA_START` on its first day, `DATA_END` on its last) |
-| W04 | Trouble Code × Category combinations missing from the reference (see `unmapped.csv`); affected groups may go untested. For a renamed or split Category, map each new name to the old name in `CATEGORY_ALIASES` so its series continues; use `REQUEST_TYPES_LOCAL` only for genuinely new combinations. **Blocking** when they exceed `MAX_UNMAPPED_SHARE` of the latest period's unplanned tickets: a renamed Trouble Code would count planned work as unplanned, so no all-ticket change is tested; map a renamed code to the old one in `TROUBLE_CODE_ALIASES` |
+| W04 | Trouble Code × Category combinations missing from the reference (see `unmapped.csv`); affected groups may go untested. For a renamed or split Category, map each new name to the old name in `CATEGORY_ALIASES` so its series continues; use `REQUEST_TYPES_LOCAL` only for genuinely new combinations. **Blocking** when they exceed `MAX_UNMAPPED_SHARE` of the fleet's unplanned tickets in the latest period or in the baseline (the message names which, with the counts): the fleet's all-ticket change and the cohorts' all-ticket differences are not tested. Under a Trouble Code the reference does not know, a renamed code may count planned work as unplanned: map it to the old one in `TROUBLE_CODE_ALIASES`. Under Trouble Codes it knows, they have new Categories, which could still hide planned, cancelled or duplicate work: map a renamed or split Category in `CATEGORY_ALIASES`, or add a genuinely new Category of unplanned work to `REQUEST_TYPES_LOCAL` |
 | W07 | The newest equipment list is much older or newer than the case data |
 | W08 | Machines without (readable) install dates were left out |
 | W09 | Unknown Status (treated as open) or Case Record Type values. **Blocking** at 10 or more record-type tickets, which could be planned work |
@@ -440,10 +474,18 @@ the log cannot be written, E99 says so and still shows only the error's type.
 | W22 | Machines without Account Name, Model or Product Family were grouped as such |
 | W23 | Machines dropped off a later equipment list; their exposure ends midway |
 | W24 | The export date is before the last ticket; the last ticket date was used |
-| W25 | Tickets fall outside `PERIOD_EDGES` |
+| W25 | Tickets fall outside `PERIOD_EDGES`, whose edges start after the data begin or end before they end: those tickets and the machine-months outside the periods are left out. To keep them, set `PERIOD_EDGES` to span the data; to leave them out on purpose, set `DATA_START` to the first edge and `DATA_END` to the day before the last (W01 then counts the tickets left out) |
 | W26 | **Blocking.** None of the tickets opened in the 14 days before the export date is still open: the export may be filtered to closed cases (every case row counts, whatever `DATA_END` says; not judged with fewer than 30 such tickets) |
 | W27 | A Category appeared in or disappeared from the latest period against the baseline: the Category-level tests of the groups it names were held back, and those groups' totals were still tested. (When the new names are missing from the reference, W04 covers it: those groups are held back at every level, or only at Category level when their Trouble Code decides the group.) For a renamed or split Category, map each new name to the old one in `CATEGORY_ALIASES` |
-| W28 | A planned-work Trouble Code written another way ('Preventive Maintenance', or a different case, spacing or punctuation) was read as the planned-work code, so those tickets count as planned work |
+| W28 | A planned-work Trouble Code written another way ('Preventive Maintenance', or a different case, spacing or punctuation) was read as the planned-work code, so those tickets count as planned work; a Category the copied views leave out written another way ('Canceled Request') was read as that Category, so those cases stay out (with their Trouble Codes). Rows that `TROUBLE_CODE_ALIASES` or `CATEGORY_ALIASES` mapped there are counted apart. Each written form is shown with any character that does not show, such as a non-breaking or doubled space, written as `\u00a0` or `\u0020` |
+
+W03 also blocks when the case rows stop well before `DATA_END`, or start well after `DATA_START`: when the business
+days in between take at least 5% of a period the window covers whole (4 business days of a quarter, 1 or 2 of a
+month) and would hold at least 30 rows at the recent usual rate. Weekends and US federal holidays count for nothing.
+Set `DATA_START` and `DATA_END` only to days the export covers.
+
+W27 also names the Categories whose install-cohort comparisons were held back: only those that appeared or
+disappeared, not every Category of their groups.
 
 ## Privacy
 
@@ -453,9 +495,13 @@ the log cannot be written, E99 says so and still shows only the error's type.
 - The scan checks every table, the manifest, chart text, the report and the email before anything is published.
   The executed-notebook scan applies only to `ipa-trends run --engine notebook`, which publishes nothing until the
   notebook passes it too. It reads everything the filed copy keeps: every cell (Markdown and code, cells you added
-  included), every output and the metadata. The filed copy keeps nothing the scan cannot read, as an image can show
+  included), every output and the metadata, each text as stored and as displayed (a name escaped in HTML as
+  `&amp;`, split by a tag such as a chart label's `<br>`, or coloured in console output is still found). The filed
+  copy keeps nothing the scan cannot read, as an image can show
   a name that no text holds (an SVG can draw its words as shapes): every image (SVG included), cell attachment,
-  `data:` URI, PDF, JavaScript and widget view is left out, an output that loses one showing a short note instead.
+  `data:` URI, PDF, JavaScript and widget view is left out, an output that loses one showing a short note instead
+  (after its plain text, if it has any). Console output and error messages are kept as written, and so is code in
+  Markdown unless HTML, a link or other markup comes before it in the cell (a renderer might not read it as code).
   A notebook saved from Jupyter, or written by papermill, is not scanned: keep such copies out of shared folders.
   The notebook that `--engine notebook` files (in `runs/<run_id>/`, or beside a
   failure record in `failed/<stamp>/`) leaves out the injected parameter values (the manifest lists the parameters),
@@ -463,17 +509,33 @@ the log cannot be written, E99 says so and still shows only the error's type.
   such paths, the notebook does not.
 - A one-word real string (a city, location or credentialing note) that equals a word the package writes itself, or a
   Trouble Code, Category or request group of the request-type reference or `REQUEST_TYPES_LOCAL`, is not counted on
-  its own; account names and multi-word names are. Labels from the data (models, families, Categories outside the
-  reference) never exempt anything, so a city typed into the Model column stops publication with P01. If a model or
-  Category word genuinely equals such a string (a Location 'Remote' and the model LVD-Remote-2.0), list it in
-  `PRIVACY_ALLOW`; an account name or an identifier (a serial or case number, letters included) always counts,
-  listed or not. The executed notebook is scanned with the same words.
-- Every account name counts, however short: a three-letter name matches that whole word, and a name made only of
-  digits matches like a number (a whole cell, or a run of four or more digits). Cities, locations and notes count from
-  four characters, and not when they are only digits, so short words do not collide with ordinary text. Account
-  names are never exempt, so an account named exactly like a word the package writes (Fleet, say) stops every run
-  with P01, and `PRIVACY_ALLOW` cannot let it through: tell the MIT team. `[no account]`, the label for machines
-  listed without an Account Name (W22), is not a name.
+  its own; multi-word names are, and so are account names, but for the three exceptions below. Labels from the data
+  (models, families, Categories outside the reference) never exempt anything, so a city typed into the Model column
+  stops publication with P01. If a model or Category word genuinely equals such a string (a Location 'Remote' and the
+  model LVD-Remote-2.0), list it in `PRIVACY_ALLOW`; an account name or an identifier (a serial or case number,
+  letters included) always counts, listed or not. The executed notebook is scanned with the same words.
+- Account names count from one character: a three-letter name matches that whole word, and a name made only of digits
+  matches like a number (a whole cell, or a run of four or more digits). Names are compared without accents, letter
+  case or character width (Lévis matches Levis, ＢＨ matches BH), a name in another script (Cyrillic, Chinese) as a
+  run of characters, and a name that holds a year keeps it (Fake Memorial Hospital 2017 is looked for whole). Three
+  kinds of account name are not looked for, because the scan cannot tell them apart from what the package writes
+  itself, and showing them identifies nobody: a one-word name of one to three characters that is one of the
+  package's exempt short words (IPA, which the default title and the input file names hold, or All, New, Q3, a
+  warning code such as W04, or a word of the request-type reference such as SAM), a number of one to three digits
+  (0, for example, which charts show as an axis value), and a name made only of a year or another format the package
+  generates (2019, 36M). The exempt short words are a fixed list, `privacy.OUTPUT_SHORT_WORDS`, of the short words
+  measured in the outputs of the runs the tests publish, plus sets derived from the code (warning codes, cadence
+  codes, the number words of the cadence phrases, the letters of date formats such as %m/%d/%Y). A word that only the
+  package's code or console messages hold is not on it (an account named Abc or BH is looked for), and neither are
+  the words of `REQUEST_TYPES_LOCAL`. So any other short account name typed into the title or a model label stops
+  publication, but IPA, or an account numbered 123, does not. The manifest's privacy totals count the account names
+  these three rules leave out, never the names. Every other account name counts, listed in `PRIVACY_ALLOW` or not: an
+  account named like a longer package word (Fleet, say) or like a model word (MV, say) stops every run with P01; tell
+  the MIT team. Cities, locations and notes count from four characters, and not when they are only digits or only a
+  date, so short words do not collide with ordinary text. Nor do they count when every word of them is one the
+  package writes, a number or a date (a notes cell 2026-01-01, 2026 Q3 or Training 2016), as the outputs hold such
+  words side by side in their dates, labels and sentences; an address with a street name still counts. `[no account]`,
+  the label for machines listed without an Account Name (W22), is not a name.
 - Keep `trends/data/` out of version control and restrict access to `OUTPUT_DIR`. `trends/.gitignore` ignores
   `data/`, spreadsheets and CSV files, parameter files other than the examples, executed notebooks (every `.ipynb`
   file but `ticket_trends.ipynb`), `.venv/` and log files.

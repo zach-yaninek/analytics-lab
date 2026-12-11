@@ -404,6 +404,38 @@ def test_age_band_per_period():
     assert list(mp.sort_values('period_pos').age_band.astype(str)) == ['2-4', '4-6']
 
 
+def test_period_edges_inside_the_data_leave_their_months_out():
+    """PERIOD_EDGES that start after the data begin and end before they end: a machine's months summed over the
+    periods equal its months between the first edge and the last, the tickets outside are counted apart (W25), and
+    the runtime checks pass; a day lost inside the periods still stops the run (C01). Before, the months were
+    compared with the whole window, so such edges stopped every run with C01. Without PERIOD_EDGES (a cadence's grid,
+    which covers the whole window), the same grid still stops the run: a grid that misses a day of the window is a
+    fault, not a choice."""
+    from ipa_trends.errors import CheckError
+    grid = CAD.period_grid(None, T('2026-01-01'), T('2026-09-01'),
+                           explicit_edges=['2026-02-01', '2026-04-01', '2026-07-01'])
+    pop = _mini_pop(['2026-01-01', '2026-03-15', '2026-07-15', '2026-01-01'],
+                    ['2020-01-01', '2026-03-15', '2026-07-15', '2020-01-01'],
+                    ends=['2026-09-01', '2026-09-01', '2026-09-01', '2026-01-20'])   # the last one was removed
+    pop['months'] = FX.months_between(pop.start, pop.end)
+    t = _mini_tickets(['X0', 'X0', 'X0', 'X2'], ['2026-01-10', '2026-02-10', '2026-08-10', '2026-07-20'])
+    cat = EXP.issue_catalog(t)
+    mp, outside = EXP.machine_periods(pop, t, grid, cat, [])
+    per = mp.groupby('mi').months.sum().reindex(range(4), fill_value=0.0)
+    assert outside == 3 and int(mp['all'].sum()) == 1, (outside, mp)
+    assert close(per[0], 150 / 30.4375) and close(per[1], 108 / 30.4375) and per[2] == 0 and per[3] == 0, per
+    assert EXP.run_checks(EXP.invariants(pop, t, mp, grid, cat, outside, explicit=True)) > 0
+    lost = mp.assign(months=mp.months - (mp.mi == 1) * (1 / 30.4375) / (mp.mi == 1).sum())
+    for months, explicit, what in ((lost, True, 'a day lost inside the periods'),
+                                   (mp, False, 'a cadence grid that misses part of the window')):
+        try:
+            EXP.run_checks(EXP.invariants(pop, t, months, grid, cat, outside, explicit=explicit))
+        except CheckError as e:
+            assert e.code == 'C01' and 'months summed over periods' in e.message, e.message
+        else:
+            raise AssertionError(f'{what} passed the runtime checks')
+
+
 def test_ledger_and_removal():
     a = pd.DataFrame({'serial': ['A', 'B', 'C'], 'account': ['x', 'y', 'y'], 'model': ['M'] * 3, 'family': ['F'] * 3,
                       'service_status': ['S'] * 3, 'service_plan': ['P'] * 3, 'ownership': [None] * 3,
@@ -579,7 +611,10 @@ def test_taxonomy_gate_appeared_and_vanished():
                                                              _fleet_category_cells(t, '2025-10-01', 3), 10)
     assert every == set() and unmapped_cat == set() and moved == {'Door', 'Mechanical'}
     assert facts == {'appeared': ['Electro/Mechanical / Deposit Door - Latch',
-                                  'Electro/Mechanical / Deposit Door - Sensor'], 'vanished': ['Door / Deposit Door']}
+                                  'Electro/Mechanical / Deposit Door - Sensor'], 'vanished': ['Door / Deposit Door'],
+                     'appeared_pairs': [['Electro/Mechanical', 'Deposit Door - Latch'],
+                                        ['Electro/Mechanical', 'Deposit Door - Sensor']],
+                     'vanished_pairs': [['Door', 'Deposit Door']], 'unmapped_pairs': []}
     grid5 = CAD.period_grid(CAD.Cadence(3), T('2025-01-01'), T('2026-04-01'))
     t = _taxonomy_tickets(5, split_from=3)                           # latest 2026 Q1, split in 2025 Q4
     cells = _fleet_category_cells(t, '2026-01-01', 4)                 # Deposit Door: 22.5 expected, none seen
@@ -597,28 +632,134 @@ def test_taxonomy_gate_appeared_and_vanished():
     every, _, moved, _ = CMP.taxonomy_blocked(t, grid, 3, groups, 0.05, [0, 1, 2],
                                               _fleet_category_cells(t, '2025-10-01', 3), 10)
     assert {'Door', 'Mechanical', 'Unmapped'} <= every and moved == set()
+    # an unmapped Category under a Trouble Code that decides the group (1 of Software's 10 latest tickets): only the
+    # group's Category level is blocked, and the gate names the unmapped Category, whose cohort rows are held back
+    t = _taxonomy_tickets(4)
+    t['unmapped'] = t.category == 'Training'
+    every, unmapped_cat, moved, facts = CMP.taxonomy_blocked(t, grid, 3, groups, 0.05, [0, 1, 2],
+                                                             _fleet_category_cells(t, '2025-10-01', 3), 10)
+    assert (every, unmapped_cat, moved) == (set(), {'Software'}, set())
+    assert facts['unmapped_pairs'] == [['Software', 'Training']] and facts['appeared_pairs'] == []
+    t['unmapped'] = t.category.isin(['Training', 'SAM'])            # SAM's Trouble Code does not decide its group
+    assert CMP.taxonomy_blocked(t, grid, 3, groups, 0.05, [0, 1, 2])[3]['unmapped_pairs'] == [['Software', 'Training']]
 
 
 def test_unmapped_guard_holds_back_all_ticket_tests():
-    """Unmapped combinations above MAX_UNMAPPED_SHARE of the latest period's unplanned tickets (a renamed planned-work
-    code would count planned work as unplanned tickets) hold back the all-ticket tests with a reason giving the share,
-    and make W04 blocking; other periods' unmapped tickets do not count."""
+    """An all-ticket cell is held back when its own unmapped tickets exceed MAX_UNMAPPED_SHARE of its unplanned tickets
+    in the latest period or in its pooled baseline: a renamed planned-work code used on one model only, or only in the
+    baseline, made a false flag in a run marked ready, and the fleet-wide share of the latest period missed both. Each
+    cell counts its unmapped tickets from the machine x period frame, as it counts its tickets (so MODEL_FILTER
+    applies); the reason names the period and the counts, and says whether the tickets have new Categories under
+    Trouble Codes the reference knows or (some of them) a Trouble Code it does not know. W04 blocks when the fleet's
+    cell is held back, and its text and fix follow the same distinction."""
+    from types import SimpleNamespace
+
     from ipa_trends import engine
-    grid = CAD.period_grid(CAD.Cadence(3), T('2026-01-01'), T('2026-10-01'))
-    u = pd.DataFrame({'ts': pd.date_range('2026-07-01', periods=100, freq='20h'), 'unmapped': np.arange(100) < 6})
-    assert CMP.unmapped_guard(u, grid, 2, 0.05, 'quarter') == (
-        6, 100, "possible taxonomy change: 6.0% of the latest quarter's unplanned tickets have a Trouble Code x "
-                'Category missing from the reference')
-    u['unmapped'] = np.arange(100) < 5                                  # 5% is not above MAX_UNMAPPED_SHARE
-    early = pd.DataFrame({'ts': pd.date_range('2026-01-05', periods=50, freq='D'), 'unmapped': True})
-    assert CMP.unmapped_guard(pd.concat([u, early], ignore_index=True), grid, 2, 0.05) == (5, 100, '')
+    L, B = 'in 2026 Q3', 'in the baseline (2025 Q3 to 2026 Q2)'
+    assert CMP.unmapped_reason([(L, 6, 0, 100), (B, 0, 0, 400)], 0.05) == (
+        'possible taxonomy change: in 2026 Q3, 6 of the 100 unplanned tickets (6.0%) have a new Category under a '
+        'Trouble Code the reference knows')
+    assert CMP.unmapped_reason([(L, 5, 5, 100), (B, 20, 20, 400)], 0.05) == ''     # 5% is not above the share
+    # a share just above the limit never reads as the limit, and one ticket takes the singular
+    assert CMP.unmapped_reason([(L, 30, 0, 599)], 0.05) == (
+        'possible taxonomy change: in 2026 Q3, 30 of the 599 unplanned tickets (5.01%) have a new Category under a '
+        'Trouble Code the reference knows')
+    assert CMP.unmapped_reason([(L, 1, 1, 19)], 0.05) == (
+        'possible taxonomy change: in 2026 Q3, 1 of the 19 unplanned tickets (5.3%) has a Trouble Code x Category '
+        'missing from the reference, under a Trouble Code it does not know')
+    assert (CMP._pct_over(0.10001, 0.1), CMP._pct_over(0.0500001, 0.05)) == ('10.001%', 'just over 5%')
+    assert CMP.unmapped_reason([(L, 0, 0, 100), (B, 120, 90, 400)], 0.05, "the fleet's") == (
+        "possible taxonomy change: in the baseline (2025 Q3 to 2026 Q2), 120 of the fleet's 400 unplanned tickets "
+        '(30%) have a Trouble Code x Category missing from the reference, 90 of them under a Trouble Code it does not '
+        'know')
+    assert CMP.unmapped_reason([(L, 40, 40, 90), (B, 30, 30, 300)], 0.05) == (
+        'possible taxonomy change: in 2026 Q3, 40 of the 90 unplanned tickets (44%) and in the baseline (2025 Q3 to '
+        '2026 Q2), 30 of the 300 unplanned tickets (10%) have a Trouble Code x Category missing from the reference, '
+        'all under a Trouble Code it does not know')
+    # machine x period counts beside the issue columns: two machines of two models, quarters 2025 Q3 (0) to 2026 Q3 (4)
+    grid = CAD.period_grid(CAD.Cadence(3), T('2025-07-01'), T('2026-10-01'))
+    pop = _mini_pop(['2025-07-01'] * 2, ['2020-01-01'] * 2, ['2026-10-01'] * 2).assign(model=['M', 'N'])
+    t = _mini_tickets(['X0'] * 4 + ['X1'] * 3, ['2025-08-01', '2025-08-02', '2026-07-01', '2026-07-02', '2025-08-01',
+                                                '2026-07-01', '2026-07-02'])
+    t['unmapped'] = [True, False, True, True, False, False, True]
+    t['unknown_code'] = [False, False, True, False, False, False, True]
+    t['trouble_code'] = ['Miscellaneous', 'Electronics', 'PM Visit', 'Miscellaneous', 'Electronics', 'Electronics',
+                         'PM Visit']
+    mp, _ = EXP.machine_periods(pop, t, grid, EXP.issue_catalog(t), ['model'])
+    by = mp.set_index(['serial', 'period_pos'])[[EXP.UNMAPPED_COL, EXP.UNKNOWN_CODE_COL, 'all']]
+    assert by.loc[('X0', 0)].tolist() == [1, 0, 2] and by.loc[('X0', 4)].tolist() == [2, 1, 2]
+    assert by.loc[('X1', 0)].tolist() == [0, 0, 1] and by.loc[('X1', 4)].tolist() == [1, 1, 2]
+    assert [list(x) for x in CMP.unmapped_counts(mp, 'model', ['M', 'N'], [4])] == [[2, 1], [1, 1]]
+    assert [list(x) for x in CMP.unmapped_counts(mp, 'model', ['M', 'N'], [0, 1, 2, 3])] == [[1, 0], [0, 0]]
+    # with MODEL_FILTER ['N'] the fleet is model N: its unmapped tickets only
+    assert [list(x) for x in CMP.unmapped_counts(mp[mp.model == 'N'], '_fleet', ['Fleet'], [4])] == [[1], [1]]
+    # the guard over comparison rows: the fleet and model M exceed the share in the baseline only, model N nowhere
+    c = pd.DataFrame({'stratum_dim': ['fleet', 'model', 'model', 'fleet'], 'stratum': ['Fleet', 'M', 'N', 'Fleet'],
+                      'issue_key': ['all', 'all', 'all', 'group|Door'], 'tickets_latest': [100.0, 60, 40, 30],
+                      'tickets_baseline': [400.0, 240, 160, 120], 'unmapped_latest': [3.0, 1, 2, np.nan],
+                      'unknown_code_latest': [2.0, 0, 2, np.nan], 'unmapped_baseline': [30.0, 30, 0, np.nan],
+                      'unknown_code_baseline': [0.0, 0, 0, np.nan]})
+    ctx = SimpleNamespace(params=SimpleNamespace(MAX_UNMAPPED_SHARE=0.05), grid=grid, t=t, mp=mp)
+    held, facts = CMP.unmapped_guard(ctx, c, 4, [0, 1, 2, 3])
+    fleet = ("possible taxonomy change: in the baseline (2025 Q3 to 2026 Q2), 30 of the fleet's 400 unplanned tickets "
+             '(7.5%) have a new Category under a Trouble Code the reference knows')
+    assert list(held) == [fleet, 'possible taxonomy change: in the baseline (2025 Q3 to 2026 Q2), 30 of the 240 '
+                                 'unplanned tickets (12%) have a new Category under a Trouble Code the reference knows',
+                          '', '']
+    assert facts['all_tickets_held_back'] == fleet and facts['unmapped_exceeded'] == ['baseline']
+    assert (facts['unmapped_codes_known'], facts['unmapped_codes_unknown']) == (['Miscellaneous'], [])
     w = INP.Warnings()
     w.add('W04', '12 unplanned ticket(s) in 2 Trouble Code x Category combination(s) are not in the request-type '
                  'reference (see unmapped.csv); groups they affect may go untested', 'old fix')
-    engine.unmapped_blocks(w, {'unmapped_tickets_latest': 6, 'unplanned_tickets_latest': 100}, '2026 Q3')
-    assert len(w.items) == 1 and w.items[0]['blocking'] and 'TROUBLE_CODE_ALIASES' in w.items[0]['fix']
-    assert 'may go untested; in 2026 Q3, 6 of the 100 unplanned tickets (6.0%) have such a combination' in \
-        w.items[0]['message']
+    engine.unmapped_blocks(w, facts, '2026 Q3')
+    msg, fix = w.items[0]['message'], w.items[0]['fix']
+    assert len(w.items) == 1 and w.items[0]['blocking']
+    assert ('may go untested; in the baseline (2025 Q3 to 2026 Q2), 30 of the 400 unplanned tickets (7.5%) have a new '
+            'Category under a Trouble Code the reference knows (Miscellaneous): until they are classified the run '
+            "cannot rule out planned, cancelled or duplicate work recoded under that code, so neither the fleet's change "
+            'in all unplanned tickets nor any cohort difference in them was tested') in msg
+    assert 'renamed Trouble Code would' not in msg and fix.index('CATEGORY_ALIASES') < fix.index('TROUBLE_CODE_ALIASES')
+    # some of them under a Trouble Code the reference does not know: a renamed Trouble Code, its parameter first
+    w = INP.Warnings()
+    engine.unmapped_blocks(w, {'unmapped_exceeded': ['latest'], 'unmapped_tickets_latest': 165,
+                               'unplanned_tickets_latest': 370, 'unknown_code_tickets_latest': 120,
+                               'unmapped_codes_known': ['Electro/Mechanical'],
+                               'unmapped_codes_unknown': ['Scheduled Maintenance']}, 'Sep 2026')
+    msg, fix = w.items[0]['message'], w.items[0]['fix']
+    assert w.items[0]['blocking'] and ('in Sep 2026, 165 of the 370 unplanned tickets (44.6%) have such a '
+                                       'combination, 120 under a Trouble Code the reference does not know (Scheduled '
+                                       'Maintenance) and 45 with a new Category under one it knows '
+                                       '(Electro/Mechanical): a possible taxonomy change') in msg
+    assert fix.index('TROUBLE_CODE_ALIASES') < fix.index('CATEGORY_ALIASES')
+    # with the limit given (as the run gives it): a share just above it never reads as the limit; one ticket
+    w = INP.Warnings()
+    engine.unmapped_blocks(w, {'unmapped_exceeded': ['latest'], 'unmapped_tickets_latest': 30,
+                               'unplanned_tickets_latest': 599, 'unknown_code_tickets_latest': 0,
+                               'unmapped_codes_known': ['Electronics'], 'unmapped_codes_unknown': []}, '2026 Q3', 0.05)
+    assert 'in 2026 Q3, 30 of the 599 unplanned tickets (5.01%) have a new Category' in w.items[0]['message']
+    w = INP.Warnings()
+    engine.unmapped_blocks(w, {'unmapped_exceeded': ['latest'], 'unmapped_tickets_latest': 1,
+                               'unplanned_tickets_latest': 19, 'unknown_code_tickets_latest': 1,
+                               'unmapped_codes_known': [], 'unmapped_codes_unknown': ['PM Visit']}, '2026 Q3', 0.05)
+    assert ('in 2026 Q3, 1 of the 19 unplanned tickets (5.3%) has such a combination, under a Trouble Code the '
+            'reference does not know (PM Visit)') in w.items[0]['message']
+
+
+def test_cohort_all_ticket_rows_held_back_by_their_own_unmapped_tickets():
+    """A cohort's all-ticket row is held back when the cohort's own unmapped tickets exceed MAX_UNMAPPED_SHARE of its
+    unplanned tickets over the contrast window, as a time-trend cell is (besides every cohort's row when the fleet's
+    cell is held back); issue-level rows are left to the taxonomy gate."""
+    mp = pd.DataFrame({'period_pos': [0, 1, 1, 1, 2],
+                       'install_cohort': pd.Categorical(['2024', '2024', '2025', '2023', '2025']),
+                       EXP.UNMAPPED_COL: [9, 3, 1, 0, 5], EXP.UNKNOWN_CODE_COL: [9, 3, 0, 0, 5]})
+    c = pd.DataFrame({'install_cohort': ['2024', '2025', '2023', '2024'], 'issue_level': ['all', 'all', 'all', 'group'],
+                      'tickets': [40.0, 30, 50, 10]})
+    assert list(COH.own_unmapped(c, mp, [1, 2], '2026 Q2 to 2026 Q3', 0.05)) == [
+        'possible taxonomy change: in 2026 Q2 to 2026 Q3, 3 of the 40 unplanned tickets (7.5%) have a Trouble Code x '
+        'Category missing from the reference, all under a Trouble Code it does not know',
+        'possible taxonomy change: in 2026 Q2 to 2026 Q3, 6 of the 30 unplanned tickets (20%) have a Trouble Code x '
+        'Category missing from the reference, 5 of them under a Trouble Code it does not know', '', '']
+    assert list(COH.own_unmapped(c, mp.drop(columns=[EXP.UNMAPPED_COL]), [1, 2], 'x', 0.05)) == [''] * 4
 
 
 def test_two_sided_p():
@@ -694,11 +835,13 @@ def test_cohort_call_rule():
 
 
 def test_cohort_taxonomy_gate():
-    """Cohort rows are held back as the comparison holds back its cells (every level of the groups unmapped
-    combinations block, the Category level of groups with new, appeared or vanished Categories, the all-ticket rows
-    when unmapped tickets exceed MAX_UNMAPPED_SHARE), and so is a Category whose fleet series starts or stops within
-    the history, because the same-age ratio spans the whole history (a renamed Category's 2026 installs read 17.5x
-    their same-age comparators on the synthetic fixture)."""
+    """Cohort rows are held back by the comparison's taxonomy gate: every level of the groups unmapped combinations
+    block, the all-ticket rows when unmapped tickets exceed MAX_UNMAPPED_SHARE, and at the Category level only the
+    Categories the gate names (appeared, matched by name within the groups it holds back, and vanished), not the
+    whole group as the time trend does: a split of Computer Board used to hold back the planted Touchscreen 2022-23
+    call-out. A Category whose fleet series starts or stops within the history is held back too, because the same-age
+    ratio spans the whole history (a renamed Category's 2026 installs read 17.5x their same-age comparators on the
+    synthetic fixture)."""
     hist, win = list(range(10)), [6, 7, 8, 9]                 # ten final periods, the window is the last four
     mp = pd.DataFrame({'period_pos': hist, 'months': 1000.0,
                        'new': [0] * 8 + [30, 30],             # starts in the window (a new name): 36 expected before
@@ -708,21 +851,102 @@ def test_cohort_taxonomy_gate():
     assert COH.broken_series(mp, hist, win, ['new', 'old', 'mid', 'steady', 'rare'], 10) == ['new', 'old']
     assert COH.broken_series(mp, hist, win, ['new'], 40) == [] and COH.broken_series(mp, win, win, ['new'], 10) == []
     c = pd.DataFrame({'issue_key': ['all', 'group|Door', 'category|Door|Deposit Door', 'group|Electronics',
-                                    'category|Electronics|Touchscreen', 'category|Mechanical|SAM',
-                                    'category|Network|Firewall'],
-                      'issue_level': ['all', 'group', 'category', 'group', 'category', 'category', 'category'],
-                      'issue_group': ['', 'Door', 'Door', 'Electronics', 'Electronics', 'Mechanical', 'Network']})
+                                    'category|Electronics|Main Board', 'category|Electronics|Touchscreen',
+                                    'category|Mechanical|SAM', 'category|Mechanical|Belt', 'category|Network|Firewall',
+                                    'category|Network|Main Board'],
+                      'issue_level': ['all', 'group', 'category', 'group'] + ['category'] * 6,
+                      'issue_group': ['', 'Door', 'Door', 'Electronics', 'Electronics', 'Electronics', 'Mechanical',
+                                      'Mechanical', 'Network', 'Network']})
+    c['issue'] = ['All unplanned tickets', 'Door', 'Deposit Door', 'Electronics', 'Main Board', 'Touchscreen', 'SAM',
+                  'Belt', 'Firewall', 'Main Board']
     held = "possible taxonomy change: 6.0% of the latest quarter's unplanned tickets have ..."
     tax = {'taxonomy_blocked_groups': ['Door'], 'taxonomy_blocked_category_groups': ['Electronics', 'Mechanical'],
-           'taxonomy_moved_groups': ['Mechanical'], 'all_tickets_held_back': held}
-    why = COH.taxonomy_reasons(c, tax, broken=['category|Network|Firewall', 'category|Electronics|Touchscreen'])
+           'taxonomy_moved_groups': ['Mechanical'], 'taxonomy_appeared': ['Electronics / Main Board'],
+           'taxonomy_vanished': ['Mechanical / SAM'], 'taxonomy_appeared_pairs': [['Electronics', 'Main Board']],
+           'taxonomy_vanished_pairs': [['Mechanical', 'SAM']], 'all_tickets_held_back': held}
+    why = COH.taxonomy_reasons(c, tax, broken=['category|Network|Firewall'])
+    # Touchscreen and Belt, siblings of a named Category, stay tested (they used to read 'new Categories in this
+    # group' and 'a Category in this group appeared or disappeared'), and so does a Main Board of another group
     assert list(why) == [held, 'possible taxonomy change (unmapped Categories)',
-                         'possible taxonomy change (unmapped Categories)', '',
-                         'possible taxonomy change (new Categories in this group)',
-                         'possible taxonomy change (a Category in this group appeared or disappeared)',
-                         'possible taxonomy change (this Category starts or stops within the history)']
-    assert list(COH.taxonomy_reasons(c, None)) == [''] * 7
+                         'possible taxonomy change (unmapped Categories)', '', COH.TAXONOMY_APPEARED, '',
+                         COH.TAXONOMY_VANISHED, '',
+                         'possible taxonomy change (this Category starts or stops within the history)', '']
+    assert COH.TAXONOMY_APPEARED == 'possible taxonomy change (this Category appeared in the latest period)'
+    assert COH.TAXONOMY_VANISHED == 'possible taxonomy change (this Category disappeared from the latest period)'
+    assert COH.held_categories(c, tax) == [('Electronics', 'Main Board'), ('Mechanical', 'SAM')]
+    assert COH.held_categories(c, {**tax, 'taxonomy_appeared_pairs': [], 'taxonomy_vanished_pairs': []}) == []
+    assert list(COH.taxonomy_reasons(c, None)) == [''] * 10
     assert list(COH.taxonomy_reasons(c, {**tax, 'all_tickets_held_back': ''}))[0] == ''
+    # a Category whose name holds ' / ' is matched whole; an appeared name under no group the gate holds is not held
+    odd = c.assign(issue_key=c.issue_key.str.replace('Main Board', 'Board / Main', regex=False))
+    assert list(COH.taxonomy_reasons(odd, {**tax, 'taxonomy_appeared_pairs': [['Electronics', 'Board / Main']]}))[4] \
+        == COH.TAXONOMY_APPEARED
+    assert list(COH.taxonomy_reasons(c, {**tax, 'taxonomy_blocked_category_groups': ['Mechanical']}))[4] == ''
+    # and so is a Trouble Code that holds ' / ' (a REQUEST_TYPES_LOCAL code 'Door / Lock' whose Category appeared):
+    # the gate's pairs are read, never its display text
+    lock = {'taxonomy_blocked_category_groups': ['Door'], 'taxonomy_moved_groups': ['Door'],
+            'taxonomy_appeared': ['Door / Lock / Deposit Door'], 'taxonomy_appeared_pairs': [['Door / Lock',
+                                                                                              'Deposit Door']]}
+    assert list(COH.taxonomy_reasons(c, lock))[2] == COH.TAXONOMY_APPEARED
+    assert COH.held_categories(c, lock) == [('Door', 'Deposit Door')]
+    # the unmapped Categories of a group whose Category level unmapped combinations block are held back too (a new
+    # name that takes over step by step never appears); their siblings, and the same name in another group, are not
+    gradual = {'taxonomy_blocked_category_groups': ['Electronics'], 'taxonomy_unmapped_pairs': [['Electronics',
+                                                                                                'Main Board']]}
+    why = list(COH.taxonomy_reasons(c, gradual))
+    assert why[4] == COH.TAXONOMY_UNMAPPED and why[5] == '' and why[9] == '' and why.count('') == 9
+    assert COH.TAXONOMY_UNMAPPED == 'possible taxonomy change (this Category is missing from the request-type ' \
+                                    'reference)'
+    assert list(COH.taxonomy_reasons(c, {**gradual, 'taxonomy_blocked_category_groups': []})) == [''] * 10
+    assert COH.held_categories(c, gradual) == []          # W27 names the appeared and vanished Categories only
+
+
+def test_cohort_taxonomy_notes():
+    """The report says when cohort rows were held back as a possible taxonomy change: the cohort chart's footer gives
+    it among the reasons for 'Not tested' when a row it draws was held back so (it used to list only too few tickets,
+    machines or accounts), and report.html names the Categories whose series starts or stops within the cohort
+    history (facts.json: cohorts.taxonomy_broken_series), which no warning names."""
+    import contextlib
+    import io
+    from ipa_trends import style as STYLE
+    rows = [_report_change('fleet', 'Fleet', 'all', 'All unplanned tickets', 'no_clear_change', 1.0, 0.9, 1.1, 0.9, 4)]
+    broken = 'possible taxonomy change (this Category starts or stops within the history)'
+    cc = pd.DataFrame({'issue_key': ['all'] * 2 + ['category|Network|Firewall'] * 2 + ['group|Door'] * 2,
+                       'issue_level': ['all'] * 2 + ['category'] * 2 + ['group'] * 2,
+                       'issue': ['All unplanned tickets'] * 2 + ['Firewall'] * 2 + ['Door'] * 2,
+                       'install_cohort': ['2021', '2022'] * 3, 'eligible': [True, True, False, False, True, True],
+                       'status': ['no_clear_difference'] * 2 + ['not_tested'] * 2 + ['no_clear_difference'] * 2,
+                       'not_tested_reason': ['', '', broken, broken, '', ''],
+                       'rate_per_100': [2.0, 2.2, 0.3, 0.4, 0.5, 0.6], 'ci_lo': [1.8, 2.0, 0.1, 0.2, 0.4, 0.5],
+                       'ci_hi': [2.2, 2.4, 0.5, 0.6, 0.6, 0.7], 'crude_ratio': [0.95, 1.05, 0.9, 1.1, 0.9, 1.1],
+                       'machines': 100, 'machine_months': 1200.0, 'tickets': [24, 26, 4, 5, 6, 7],
+                       'window_periods': 4})
+    R, REP = _report_run(rows, cc)
+    assert R.broken_series_text() == ''
+    R.facts['cohorts']['taxonomy_broken_series'] = ['Network / Firewall']
+    line = ('Not compared by install cohort, as a possible taxonomy change: Network / Firewall, whose series starts '
+            'or stops within the cohort history (a renamed or split Category, for example).')
+    assert R.broken_series_text() == line
+    R.facts['cohorts']['taxonomy_broken_series'] = ['Network / Firewall', 'Door / Deposit Door']
+    assert 'Network / Firewall, Door / Deposit Door, whose series start or stop within' in R.broken_series_text()
+    R.facts['cohorts']['taxonomy_broken_series'] = ['Network / Firewall']
+    with tempfile.TemporaryDirectory() as d:
+        REP._write_html(R, [], Path(d) / 'report.html')
+        html = (Path(d) / 'report.html').read_text(encoding='utf-8')
+    assert line in html.split('<section id="cohorts">', 1)[1].split('</section>', 1)[0]
+    # the chart's footer: Firewall drawn (through COHORT_MAP_ISSUES), then only rows that were not held back
+    for issues, want in ((['Firewall'], True), (['Door'], False)):
+        R, REP = _report_run(rows, cc, COHORT_MAP_ISSUES=issues)
+        R.facts['cohort_bins'] = ['2021', '2022']
+        S = STYLE.load()
+        if S is None:
+            return
+        with tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO()):    # save() prints
+            REP.chart_cohort_profile(S, R, Path(d) / 'cohorts.png')
+        texts = re.sub(r'\s+', ' ', ' '.join(t for drawn in S.TEXTS.values() for t in drawn))
+        assert 'Not tested: too few tickets, machines or accounts, ' in texts, texts
+        assert ('too few machines to compare with, or a possible taxonomy change (a renamed, split or unmapped '
+                'Category).' in texts) == want, texts
 
 
 def test_cohort_window_labels_and_history():
@@ -1073,7 +1297,8 @@ def test_planned_codes_read_through_spelling_and_aliases():
     assert facts['planned'] == 4 and facts['planned_codes_respelt'] == 3 and facts['unplanned'] == 4
     assert list(t.trouble_code[:3]) == ['Preventative Maintenance', 'Preventative Maintenance', 'Installation']
     assert w['W28']['message'].startswith('case export: 3 ticket(s) have a planned-work Trouble Code written another '
-                                          "way ('PREVENTATIVE  maintenance' read as 'Preventative Maintenance': 1; ")
+                                          "way ('PREVENTATIVE\\u0020\\u0020maintenance' read as 'Preventative "
+                                          "Maintenance': 1; ")
     assert not w['W28']['blocking'] and 'TROUBLE_CODE_ALIASES' in w['W28']['fix']
     t, facts, w = read({'Scheduled Maintenance': 'Preventative Maintenance'})
     assert facts['planned'] == 5 and t.service_group[4] == 'Planned work' and facts['planned_codes_respelt'] == 3
@@ -1083,6 +1308,48 @@ def test_planned_codes_read_through_spelling_and_aliases():
         assert e.code == 'E22' and 'TROUBLE_CODE_ALIASES' in e.message
     else:
         raise AssertionError('a list accepted as TROUBLE_CODE_ALIASES')
+
+
+def test_excluded_categories_read_through_spelling_and_w28_shows_written_forms():
+    """CASE_VIEWS also leaves out the Categories 'Cancelled Request' and 'Duplicate Case' (read from the views, as the
+    planned-work codes are). A Category written another way ('Canceled Request', 'Duplicate case', other spacing) is
+    read as the one the views name before they run, so cancelled and duplicate cases stay out of the unplanned
+    tickets, and W28 lists the written forms with their Trouble Codes. W28 shows differences that do not show in
+    print (a non-breaking space, a zero-width space, a doubled space), and counts rows an alias maps apart from rows
+    read through the spelling rule, so R7's count stays a count of respelt planned-work codes."""
+    assert INP.EXCLUDED_CATEGORIES == ('Cancelled Request', 'Duplicate Case')        # read from the verbatim views
+    assert INP.code_key('Canceled  request') == INP.code_key('Cancelled Request')
+    codes = ['Miscellaneous'] * 5 + ['Electronics', 'Preventative\xa0Maintenance', 'Preventive Maintenance\u200b',
+                                     'Scheduled Maintenance', 'Preventive Maintenance']
+    cats = ['Canceled Request', 'Duplicate case', 'cancelled  request', 'Duplicate', 'Cancelled Request',
+            'Duplicate-Case', 'Annual', 'Annual', 'Annual', 'Canceled Request']
+    n = len(codes)
+    frame = pd.DataFrame({'Case Number': [f'C{i}' for i in range(n)], 'Account Name': 'Fake Clinic 1',
+                          'Serial #': [f'S{i}' for i in range(n)],
+                          'Date/Time Opened': [dt.datetime(2026, 7, 1 + i, 9) for i in range(n)],
+                          'Case Record Type': 'General Case', 'Status': 'Trouble Closed', 'Trouble Code': codes,
+                          'Trouble Code Category': cats, 'Trouble Reported': 'Fake text'},
+                         index=pd.Index(range(2, n + 2), name='excel_row')).astype(object)
+    w = INP.Warnings()
+    t, _, _, facts, _ = INP.build_tickets(frame, {}, CFG.resolve(
+        {'TROUBLE_CODE_ALIASES': {'Scheduled Maintenance': 'Preventive Maintenance'}}), w)
+    assert list(t.service_group) == ['Cancelled request', 'Duplicate case', 'Cancelled request', 'Other recorded issue',
+                                     'Cancelled request', 'Duplicate case'] + ['Planned work'] * 4
+    assert list(t.unplanned) == [False] * 3 + [True] + [False] * 6
+    assert (facts['planned_codes_respelt'], facts['planned_codes_aliased'], facts['excluded_categories_respelt'],
+            facts['excluded_categories_aliased']) == (3, 1, 4, 0)
+    msg = {x['code']: x for x in w.items}['W28']['message']
+    for part in ("3 ticket(s) have a planned-work Trouble Code written another way (",
+                 "'Preventative\\u00a0Maintenance' read as 'Preventative Maintenance': 1",
+                 "'Preventive Maintenance\\u200b' read as 'Preventative Maintenance': 1",
+                 "4 ticket(s) have a Category that CASE_VIEWS excludes written another way (",
+                 "'Canceled Request' (Trouble Code Miscellaneous) read as 'Cancelled Request': 1",
+                 "'Duplicate-Case' (Trouble Code Electronics) read as 'Duplicate Case': 1",
+                 "'cancelled\\u0020\\u0020request' (Trouble Code Miscellaneous) read as 'Cancelled Request': 1",
+                 "1 ticket(s) have a Trouble Code that TROUBLE_CODE_ALIASES maps to a planned-work code ('Scheduled "
+                 "Maintenance' read as 'Preventative Maintenance': 1)"):
+        assert part in msg, (part, msg)
+    assert '\xa0' not in msg and '\u200b' not in msg and "'Duplicate'" not in msg
 
 
 def test_case_months_include_months_without_rows():
@@ -1099,7 +1366,7 @@ def test_completeness_check_counts_whole_edge_months():
     """W03 judges an edge month when the window covers it whole: a DATA_END declared at a quarter's end whose last
     month has no rows is blocking (that month used to be skipped as possibly partial, and the quarter went out final
     with two months of tickets), and so is an empty first month with DATA_START on its first day. A partly covered
-    edge month stays out of the check and of the typical month."""
+    edge month stays out of the monthly check and of the typical month; the edge-gap check judges it instead."""
     from ipa_trends import engine
     days = pd.date_range('2026-01-01', '2026-08-31 23:00', freq='7h')        # January to August, ~106 rows a month
 
@@ -1110,13 +1377,100 @@ def test_completeness_check_counts_whole_edge_months():
     out = w03('2026-01-01', '2026-10-01')                 # DATA_END 2026-09-30, September missing
     assert len(out) == 1 and out[0][0] == 'W03' and '(2026-09)' in out[0][1] and out[0][2]
     assert w03('2026-01-01', '2026-09-01') == []          # the window ends with August: nothing is missing
-    assert w03('2026-01-01', '2026-09-16') == []          # September partly covered (and empty): not judged
+    out = w03('2026-01-01', '2026-09-16')                 # September partly covered (and empty): not a month in
+    assert len(out) == 1 and '(2026-09)' not in out[0][1] and out[0][2]     # the check, but the rows stop short
+    assert 'the case rows stop on 2026-08-31, 15 days before DATA_END (2026-09-15' in out[0][1]
     late = days[days >= '2026-01-28']                     # January holds its last four days only
     assert w03('2026-01-28', '2026-09-01', late) == []    # a partly covered first month is not judged
     out = w03('2026-01-01', '2026-09-01', late)           # DATA_START 2026-01-01: January is covered whole
     assert len(out) == 1 and '(2026-01)' in out[0][1]
     mid = days[(days < '2026-04-01') | (days >= '2026-05-01')]
     assert '(2026-04)' in w03('2026-01-15', '2026-08-20', mid)[0][1]     # an interior month, as before
+
+
+def test_completeness_check_edge_gaps():
+    """W03 also blocks when the case rows stop well before a declared DATA_END (or start well after DATA_START): the
+    business days in between would hold at least 30 rows at the recent usual rate, and are at least 5% of the
+    business days of the reporting period they fall in. Before, a quarter cut after September 9 (30% of the month's
+    rows, over the 20% bar) and a partly covered last month that is empty (ANCHOR_DATE on the 15th, or 4-4-5
+    PERIOD_EDGES) went out ready, the latest period reading as a false fall. A day missing from a quarter does not
+    block: it moves the quarter's rate by under 2%. It blocks a month of 20 business days or fewer, of which it is 5%,
+    once it would hold 30 rows. Weekends and US federal holidays count for nothing, and an end taken from the rows
+    themselves leaves no gap."""
+    from ipa_trends import engine
+    from pandas.tseries.holiday import USFederalHolidayCalendar
+    days = pd.date_range('2024-01-01', '2026-12-31')
+    business = (days.dayofweek < 5) & ~days.isin(USFederalHolidayCalendar().holidays(days[0], days[-1]))
+
+    def series(on_business, on_other):
+        n = np.where(business, on_business, on_other)
+        return pd.Series(np.repeat(days.to_numpy(), n)) + pd.to_timedelta(np.arange(n.sum()) % 12 + 7, unit='h')
+    usual, quiet = series(8, 2), series(40, 0)                # rows a business day / a weekend day or holiday
+    fell = series(np.where(days < T('2026-06-01'), 40, 8), 0)  # 40 rows a business day, 8 from June 2026
+
+    def grid(edges, labels=None):
+        e = [T(x) for x in edges]
+        return pd.DataFrame({'period_start': e[:-1], 'period_end': e[1:],
+                             'label': labels or [f'{a:%Y-%m-%d}' for a in e[:-1]]})
+    quarters = grid(pd.date_range('2024-01-01', '2027-01-01', freq='QS'))
+    quarters['label'] = [f'{a.year} Q{(a.month - 1) // 3 + 1}' for a in quarters.period_start]
+    months = grid(pd.date_range('2024-01-01', '2027-01-01', freq='MS'))
+
+    def w03(d0, d1, since=None, until=None, stamps=usual, periods=quarters):   # rows inside the window, as passed
+        w = INP.Warnings()
+        engine.completeness_check(stamps[(stamps >= T(since or d0)) & (stamps < T(until or d1))], T(d0), T(d1), w,
+                                  periods)
+        return [(x['message'], x['blocking'], x['fix']) for x in w.items if x['code'] == 'W03']
+    out = w03('2024-01-01', '2026-10-01', until='2026-09-10')            # DATA_END 2026-09-30, cut after Sep 9
+    assert len(out) == 1 and out[0][1] and '(2026-09)' not in out[0][0] and 'DATA_END only to days' in out[0][2]
+    assert out[0][0].startswith('the case rows stop on 2026-09-09, 21 days before DATA_END (2026-09-30; about 120 '
+                                'rows expected in between, 15 of the 64 business days of 2026 Q3)'), out
+    mid = grid(['2024-01-15'] + [f'{y}-{m:02d}-15' for y in (2024, 2025, 2026) for m in range(2, 13)] + ['2027-01-15'])
+    out = w03('2024-01-01', '2026-09-15', until='2026-09-01', periods=mid)   # periods from the 15th, no Sep rows
+    assert len(out) == 1 and 'stop on 2026-08-31, 14 days before DATA_END (2026-09-14; about 72 rows expected in ' \
+                             'between, 9 of the 20 business days of 2026-08-15)' in out[0][0], out
+    f445 = grid(['2024-01-01', '2026-06-28', '2026-09-27', '2026-12-27'], ['earlier', 'FY Q1', 'FY Q2'])
+    out = w03('2024-01-01', '2026-09-27', until='2026-09-01', periods=f445)  # 4-4-5 edges, DATA_END 2026-09-26
+    assert len(out) == 1 and 'stop on 2026-08-31, 26 days before DATA_END (2026-09-26; about 144 rows' in out[0][0]
+    out = w03('2024-01-01', '2026-10-01', since='2024-01-22')            # DATA_START 2024-01-01, rows from Jan 22
+    assert len(out) == 1 and 'start on 2024-01-22, 21 days after DATA_START (2024-01-01; about 104 rows' in out[0][0]
+    assert w03('2024-01-01', '2026-09-10') == []                         # no DATA_END: the rows' own last day
+    assert w03('2024-01-01', '2026-10-01') == []                         # the export covers DATA_END
+    assert w03('2024-01-01', '2026-10-01', until='2026-09-28') == []     # 3 business days missing: about 24 rows
+    assert 'about 32 rows' in w03('2024-01-01', '2026-10-01', until='2026-09-25')[0][0]          # 4: about 32
+    # a period the window covers only in part is never compared: DATA_END 2026-09-29 leaves 2026 Q3 in progress, and
+    # DATA_START 2024-02-15 makes 2024 Q1 partial, so stretches inside them do not block
+    assert w03('2024-01-01', '2026-09-30', until='2026-09-10') == []
+    assert w03('2024-02-15', '2026-10-01', since='2024-03-11') == []
+    # a stretch reaching back into a period the window covers whole is judged there (2026-08 loses 10 of 21 days)
+    out = w03('2024-01-01', '2026-09-30', until='2026-08-18', periods=months)
+    assert len(out) == 1 and '10 of the 21 business days of 2026-08-01' in out[0][0], out
+    # 40 rows a business day and none on other days: a weekend or holiday stretch never counts; one business day
+    # missing (about 40 rows) blocks neither a quarter nor a month of 21 business days, only a month of 20 or fewer
+    # (1 of the 19 of November 2026); two block a month (2 of 21 business days) but not a quarter (2 of 64)
+    assert w03('2024-01-01', '2026-09-28', until='2026-09-26', stamps=quiet) == []   # DATA_END Sunday Sep 27
+    assert w03('2024-01-01', '2026-09-08', until='2026-09-05', stamps=quiet) == []   # DATA_END Labor Day
+    assert w03('2024-01-01', '2026-12-28', until='2026-12-25', stamps=quiet) == []   # DATA_END Sunday after Christmas
+    for periods in (quarters, months):
+        assert w03('2024-01-01', '2026-09-29', until='2026-09-26', stamps=quiet, periods=periods) == []  # to Monday
+    assert w03('2024-01-01', '2026-10-01', until='2026-09-29', stamps=quiet) == []
+    assert '2 of the 21 business days of 2026-09-01' in w03('2024-01-01', '2026-10-01', until='2026-09-29',
+                                                            stamps=quiet, periods=months)[0][0]
+    assert w03('2024-01-01', '2026-12-01', until='2026-11-30', stamps=quiet) == []   # DATA_END Monday Nov 30
+    assert w03('2024-01-01', '2026-12-01', until='2026-11-30', stamps=quiet, periods=months)[0][0].startswith(
+        'the case rows stop on 2026-11-27, 3 days before DATA_END (2026-11-30; about 40 rows expected in between, '
+        '1 of the 19 business days of 2026-11-01)')
+    assert 'about 160 rows' in w03('2024-01-01', '2026-10-01', until='2026-09-25', stamps=quiet)[0][0]
+    # the rate is the recent one: after a fall from 40 to 8 rows a business day, 4 days missing expect about 32 rows
+    out = w03('2024-01-01', '2026-10-01', until='2026-09-25', stamps=fell)
+    assert len(out) == 1 and 'about 32 rows expected in between, 4 of the 64 business days of 2026 Q3' in out[0][0]
+    aware = usual.dt.tz_localize('America/New_York')
+    out = w03(T('2024-01-01', tz='America/New_York'), T('2026-10-01', tz='America/New_York'), stamps=aware,
+              until=T('2026-09-10', tz='America/New_York'),
+              periods=quarters.assign(period_start=quarters.period_start.dt.tz_localize('America/New_York'),
+                                      period_end=quarters.period_end.dt.tz_localize('America/New_York')))
+    assert len(out) == 1 and 'stop on 2026-09-09, 21 days before DATA_END (2026-09-30' in out[0][0]
+    assert '15 of the 64 business days of 2026 Q3' in out[0][0]
 
 
 def test_reader_tolerances():
@@ -1622,12 +1976,11 @@ def test_publication_is_serialized_per_output_dir():
 
 
 def test_publication_lock_admits_one_run_when_two_see_an_old_lock():
-    """The review's race: two runs start while a lock file left by a run that stopped hours ago is on disk. With a
-    lock file deleted when it looked stale, both saw it as stale, one deleted it and took a new lock, and the other then
-    deleted that live lock and published at the same time. The hooks force exactly that order (each look at the lock
-    file waits until both runs have looked; a second deletion waits until a run is publishing). Only one run may be
-    publishing at any moment, both must publish, and no run may delete the lock file."""
-    import contextlib
+    """Two runs (two threads of one process) start while a lock file left by a run that stopped hours ago is on disk.
+    Only one may be publishing at any moment, both must publish, and the lock file is never deleted: it is the same
+    file (same inode) before and after. Before, a lock file was deleted once it looked stale, so two runs that found
+    an old one could both delete it, one of them after the other had taken a new lock, and publish at the same time.
+    Without any lock this test fails: the first run waits inside its copy until the second one is there too."""
     import os
     import threading
     import time
@@ -1642,36 +1995,21 @@ def test_publication_lock_admits_one_run_when_two_see_an_old_lock():
     lock = out / PUB.LOCK_NAME
     lock.write_text('4242 2026-12-08T03:00:00\n')                         # left by a run that stopped
     os.utime(lock, (time.time() - 7200, time.time() - 7200))
-    looked, entered, second = threading.Barrier(2, timeout=5), threading.Event(), threading.Event()
-    seen, guard, errors = {'inside': 0, 'most': 0, 'deleted': 0}, threading.Lock(), []
-    real = Path.stat, Path.unlink, PUB._place, PUB.LOCK_POLL_SECONDS
+    held = os.open(lock, os.O_RDONLY)                 # keeps the file in use, so a new file could not take its inode
+    inode = os.stat(lock).st_ino
+    second = threading.Event()
+    seen, guard, errors = {'inside': 0, 'most': 0}, threading.Lock(), []
+    real = PUB._place, PUB.LOCK_POLL_SECONDS
 
-    def stat(self, *a, **k):
-        st = real[0](self, *a, **k)
-        if self.name == PUB.LOCK_NAME and not looked.broken:
-            with contextlib.suppress(threading.BrokenBarrierError):
-                looked.wait()                                             # both runs have seen the old lock
-        return st
-
-    def unlink(self, *a, **k):
-        if self.name == PUB.LOCK_NAME:
-            with guard:
-                seen['deleted'] += 1
-                n = seen['deleted']
-            if n == 2:
-                entered.wait(5)                                           # the first run is publishing by now
-        return real[1](self, *a, **k)
-
-    def place(stage, target, label):
+    def place(stage, target, label, output_dir):
         with guard:
             seen['inside'] += 1
             seen['most'] = max(seen['most'], seen['inside'])
             if seen['inside'] > 1:
                 second.set()
-        entered.set()
         second.wait(1.0)                                                  # stay while a second run could come in
         try:
-            return real[2](stage, target, label)
+            return real[0](stage, target, label, output_dir)
         finally:
             with guard:
                 seen['inside'] -= 1
@@ -1681,19 +2019,541 @@ def test_publication_lock_admits_one_run_when_two_see_an_old_lock():
             PUB.place_run(d / f's{k}', out, f'run{k}', latest=False)
         except Exception as e:                                            # noqa: BLE001 - asserted below
             errors.append(e)
-    Path.stat, Path.unlink, PUB._place, PUB.LOCK_POLL_SECONDS = stat, unlink, place, 0.05
+    PUB._place, PUB.LOCK_POLL_SECONDS = place, 0.05
     try:
         threads = [threading.Thread(target=publish, args=(k,)) for k in range(2)]
         for t in threads:
             t.start()
         for t in threads:
             t.join(60)
+        assert not errors, errors
+        assert seen['most'] == 1, f"{seen['most']} runs were publishing at the same time"
+        assert lock.exists() and os.stat(lock).st_ino == inode, 'the lock file was deleted and made again'
+        assert os.name != 'posix' or os.fstat(held).st_nlink == 1, 'the lock file was deleted'
     finally:
-        Path.stat, Path.unlink, PUB._place, PUB.LOCK_POLL_SECONDS = real
-    assert not errors, errors
-    assert seen['most'] == 1, f"{seen['most']} runs were publishing at the same time"
-    assert seen['deleted'] == 0 and lock.exists(), f"the lock file was deleted {seen['deleted']} time(s)"
+        PUB._place, PUB.LOCK_POLL_SECONDS = real
+        os.close(held)
     assert [(out / 'runs' / f'run{k}' / 'manifest.json').read_text() for k in range(2)] == ['s0', 's1']
+
+
+def test_publication_lock_needs_read_access_only():
+    """The lock file is never deleted, so on a shared OUTPUT_DIR the next user often may not write it: another user
+    created it (0644 under the usual umask). It is created readable and writable by everyone the umask allows, and a
+    run that cannot open it read-write opens it read-only, which the OS lock accepts: that run publishes, waits while
+    another process holds the lock, and makes another process wait while it holds it. A lock file the run cannot open
+    at all stops it with E30, saying that the file may belong to another user and that everyone who publishes there
+    needs read access to it; an OUTPUT_DIR it cannot write, and a drive that locks only files a run may write (NFS),
+    still say so. Before, the file was created 0600 and a second user got E30 on every run."""
+    import errno
+    import os
+    import stat
+    from ipa_trends import publish as PUB
+    from ipa_trends.errors import OutputError
+    d = Path(tempfile.mkdtemp())
+    stage, out = d / 'stage', d / 'out'
+    stage.mkdir()
+    (stage / 'rates.csv').write_text('s')
+    (stage / 'manifest.json').write_text('s')
+    umask = os.umask(0o002)                                               # a group-shared folder's umask
+    try:
+        PUB.place_run(stage, out, 'first', latest=False)
+    finally:
+        os.umask(umask)
+    lock = out / PUB.LOCK_NAME
+    if os.name == 'posix':
+        assert stat.S_IMODE(lock.stat().st_mode) == 0o664, oct(lock.stat().st_mode)
+    real_open, opened = os.open, []
+
+    def refused(also_read=False):                # how os.open answers a user who may not write (or read) the file
+        def opener(path, flags, *a, **k):
+            if Path(path).name == PUB.LOCK_NAME and (also_read or flags & (os.O_RDWR | os.O_WRONLY)):
+                raise PermissionError(errno.EACCES, 'Permission denied')
+            fd = real_open(path, flags, *a, **k)
+            if Path(path).name == PUB.LOCK_NAME:
+                opened.append(flags & (os.O_RDWR | os.O_WRONLY))
+            return fd
+        return opener
+    (d / 'other.py').write_text(                 # another run, which may write the lock file: holds it, or tries it
+        'import sys, time\nfrom pathlib import Path\nsys.path.insert(0, sys.argv[1])\n'
+        'from ipa_trends import publish as PUB\nfrom ipa_trends.errors import OutputError\n'
+        'PUB.LOCK_WAIT_SECONDS, PUB.LOCK_POLL_SECONDS = 0.3, 0.05\ntry:\n'
+        '    with PUB._publish_lock(Path(sys.argv[2])):\n        print("held", flush=True)\n'
+        '        time.sleep(float(sys.argv[3]))\nexcept OutputError as e:\n    print(e.code, flush=True)\n',
+        encoding='utf-8')
+    holder = subprocess.Popen([sys.executable, '-I', '-B', str(d / 'other.py'), str(TRENDS), str(out), '120'],
+                              stdout=subprocess.PIPE, text=True)
+    saved = os.open, PUB.LOCK_WAIT_SECONDS, PUB.LOCK_POLL_SECONDS, PUB.RETRY_WAITS, PUB._os_lock
+    try:
+        assert holder.stdout.readline().strip() == 'held', 'the other process did not take the lock'
+        os.open, PUB.LOCK_WAIT_SECONDS, PUB.LOCK_POLL_SECONDS = refused(), 0.3, 0.05
+        try:
+            PUB.place_run(stage, out, 'held', latest=False)
+        except OutputError as e:
+            assert e.code == 'E30' and 'another run is still publishing' in e.message, e.text()
+        else:
+            raise AssertionError('a run that may only read the lock file published while another run held the lock')
+        assert opened and not any(opened) and not (out / 'runs' / 'held').exists(), opened
+        holder.kill()
+        holder.wait(30)
+        PUB.LOCK_WAIT_SECONDS = 10                                        # time for Windows to release a dead lock
+        PUB.place_run(stage, out, 'read_only', latest=False)
+        assert (out / 'runs' / 'read_only' / 'manifest.json').read_text() == 's' and not any(opened)
+        with PUB._publish_lock(out):                                      # held through a read-only descriptor
+            other = subprocess.run([sys.executable, '-I', '-B', str(d / 'other.py'), str(TRENDS), str(out), '0'],
+                                   capture_output=True, text=True, timeout=60)
+        assert other.stdout.strip() == 'E30', ('a run took the lock while a read-only descriptor held it',
+                                               other.stdout, other.stderr)
+        PUB.RETRY_WAITS = ()
+        os.open = refused(also_read=True)                                 # may not even read it
+        try:
+            PUB.place_run(stage, out, 'unreadable', latest=False)
+        except OutputError as e:
+            assert e.code == 'E30' and 'may belong to another user' in e.message and 'read access' in e.fix, e.text()
+        else:
+            raise AssertionError('a lock file the run cannot open did not stop it')
+        os.open = refused()                                               # a new OUTPUT_DIR this user cannot write
+        try:
+            PUB.place_run(stage, d / 'new_out', 'new', latest=False)
+        except OutputError as e:
+            assert e.code == 'E30' and 'could not create' in e.message and 'read-only' in e.message, e.text()
+        else:
+            raise AssertionError('a lock file that could not be created did not stop the run')
+
+        def no_lock_on_read_only(fd):                                     # NFS: flock needs a descriptor for writing
+            raise OSError(errno.EBADF, 'Bad file descriptor')
+        PUB._os_lock = no_lock_on_read_only
+        try:
+            PUB.place_run(stage, out, 'nfs', latest=False)
+        except OutputError as e:
+            assert e.code == 'E30' and 'may only read it' in e.message and 'write access' in e.fix, e.text()
+        else:
+            raise AssertionError('a lock that could not be taken did not stop the run')
+        assert not [r for r in ('held', 'unreadable', 'new', 'nfs') if (out / 'runs' / r).exists()]
+    finally:
+        os.open, PUB.LOCK_WAIT_SECONDS, PUB.LOCK_POLL_SECONDS, PUB.RETRY_WAITS, PUB._os_lock = saved
+        holder.kill()
+        holder.wait(30)
+        holder.stdout.close()
+
+
+def test_shared_output_dir_between_two_user_accounts():
+    """On a shared OUTPUT_DIR (Linux, macOS), user accounts' runs take turns. A copy of latest/ that an earlier run left
+    and this run cannot delete (a file in it is open, or another account owns it) no longer stops every later run
+    with E30: it is left in place and named in a note, and a later run that can delete it does. Without latest/, a
+    latest.old-<id>/ that may hold the only copy of the previous run stays when the swap fails. A folder that another
+    account owns and this one may not write is named in the E30, never Excel: OUTPUT_DIR itself (for the lock file or
+    latest.new-<id>/), the folder above a missing OUTPUT_DIR (also one this account may not even search, which stopped
+    the run with E99 before), runs/, or that account's run folder with the same id.
+    The sticky bit on OUTPUT_DIR (chmod +t), which lets only latest/'s owner move it, is named as the cause, in the
+    E30 and in the note. As root on POSIX, real accounts (uids 5001-5003, group 4242) publish in turn: A with umask
+    002 is the scheduled job and B with 022 makes one manual run in a setgid group folder (before, the first A run
+    after B's published, and every later A run stopped with E30, so latest/ stayed at that run); then the sticky bit,
+    an OUTPUT_DIR only A may write, one run_id published by both, and a copy left by B in an OUTPUT_DIR owned by C, the
+    account that runs, which is judged by the copy's own owner. Otherwise the E30s and the sticky bit are simulated:
+    this account is taken for another, and the OS refusal that the sticky bit gives is made up."""
+    import errno
+    import json
+    import os
+    import shutil
+    import stat
+    from ipa_trends import publish as PUB
+    from ipa_trends.errors import OutputError
+    d = Path(tempfile.mkdtemp())
+
+    def staged(name, text, base=d):
+        (base / name).mkdir()
+        for f in ('rates.csv', 'manifest.json'):
+            (base / name / f).write_text(text)
+        return base / name
+
+    def state(folder):                           # the text all its files hold (one run's), a list if they differ
+        texts = sorted({p.read_text() for p in Path(folder).iterdir() if p.is_file()}) if folder.exists() else []
+        return texts[0] if len(texts) == 1 else (texts or None)
+
+    def e30(*a, **k):                            # place_run(*a, **k) must stop with E30
+        try:
+            PUB.place_run(*a, **k)
+        except OutputError as e:
+            assert e.code == 'E30', e.text()
+            return e
+        raise AssertionError('the run did not stop with E30')
+    out = d / 'out'
+    PUB.place_run(staged('s0', '0'), out, 'run0')
+    stuck = out / 'latest.old-1-abcdef'
+    (stuck / 'charts').mkdir(parents=True)
+    (stuck / 'rates.csv').write_text('old')
+    notes, real_rmtree, real_replace, waits = [], PUB.shutil.rmtree, os.replace, PUB.RETRY_WAITS
+
+    def rmtree(path, *a, **k):                   # a file in it is open in Excel, or another account owns it
+        if Path(path).name != stuck.name:
+            return real_rmtree(path, *a, **k)
+    PUB.shutil.rmtree = rmtree
+    try:
+        PUB.place_run(staged('s1', '1'), out, 'run1', out=notes.append)
+    finally:
+        PUB.shutil.rmtree = real_rmtree
+    assert (out / 'latest' / 'manifest.json').read_text() == '1' and stuck.exists()
+    assert len(notes) == 1 and stuck.name in notes[0] and 'could not be deleted' in notes[0], notes
+    assert 'updated all the same' in notes[0] and 'later run deletes it' in notes[0], notes
+    notes.clear()
+    PUB.place_run(staged('s2', '2'), out, 'run2', out=notes.append)          # free again: deleted, no note
+    assert not stuck.exists() and not notes and (out / 'latest' / 'manifest.json').read_text() == '2', notes
+    assert sorted(p.name for p in out.iterdir()) == [PUB.LOCK_NAME, 'latest', 'runs']
+    only = d / 'only'                            # no latest/: the previous run is in latest.old-<id>/ only
+    PUB.place_run(staged('o0', 'o0'), only, 'run0')
+    os.rename(only / 'latest', only / 'latest.old-2-abcdef')
+
+    def replace(src, dst, *a, **k):              # latest.new-<id>/ cannot be moved in (a file in it is locked)
+        if Path(dst) == only / 'latest':
+            raise PermissionError(errno.EACCES, 'in use')
+        return real_replace(src, dst, *a, **k)
+    os.replace, PUB.RETRY_WAITS = replace, ()
+    try:
+        e = e30(staged('o1', 'o1'), only, 'run1')
+    finally:
+        os.replace, PUB.RETRY_WAITS = real_replace, waits
+    assert 'latest/ was not created; this run is in runs/run1/' in e.message, e.text()
+    assert 'another user account' not in e.message, e.text()             # its own folders: never blamed on one
+    assert sorted(p.name for p in only.iterdir()) == [PUB.LOCK_NAME, 'latest.old-2-abcdef', 'runs']
+    assert state(only / 'latest.old-2-abcdef') == 'o0' and state(only / 'runs' / 'run1') == 'o1'
+    PUB.place_run(staged('o2', 'o2'), only, 'run2')                        # replaces latest/, then deletes the copy
+    assert sorted(p.name for p in only.iterdir()) == [PUB.LOCK_NAME, 'latest', 'runs'] and state(only / 'latest') == \
+        'o2'
+    if os.name != 'posix':
+        return
+    if os.geteuid() != 0:                        # simulated: this account is taken for another one
+        euid = PUB._EUID
+        PUB._EUID, PUB.RETRY_WAITS = (lambda: os.geteuid() + 1), ()
+        try:
+            os.chmod(out / 'runs', 0o555)        # runs/, owned by "another account" that this one may not write
+            try:
+                e = e30(staged('s3', '3'), out, 'run3')
+            finally:
+                os.chmod(out / 'runs', 0o755)
+            assert 'could not create runs/run3/: runs/ belongs to another user account' in e.message, e.text()
+            assert 'Excel' not in e.message and 'umask 002' in e.fix, e.text()
+            ro = d / 'ro'                        # a new OUTPUT_DIR, with no lock file yet, and a missing one below it
+            ro.mkdir()
+            os.chmod(ro, 0o555)
+            try:
+                e, e2 = e30(staged('s4', '4'), ro, 'run4'), e30(staged('s5', '5'), ro / 'below', 'run5')
+                os.chmod(ro, 0o600)              # one this account may not even search (Path.exists raises below it)
+                e3, e4 = e30(staged('s10', '10'), ro / 'below', 'run10'), e30(staged('s11', '11'), ro, 'run11')
+            finally:
+                os.chmod(ro, 0o755)
+            assert not [x for x in (e, e4) if 'could not create .publish.lock in OUTPUT_DIR: OUTPUT_DIR belongs to '
+                        'another user account, and this one may not write to it. This run was not published' not in
+                        x.message], (e.text(), e4.text())
+            assert not [x for x in (e2, e3) if 'could not reach or create OUTPUT_DIR: a folder above OUTPUT_DIR '
+                        'belongs to another user account, and this one may not open it or write to it' not in
+                        x.message or 'open every folder above it' not in x.fix], (e2.text(), e3.text())
+            assert not [x for x in (e, e2, e3, e4) if 'Excel' in x.message or 'umask 002' not in x.fix], \
+                (e.text(), e2.text(), e3.text(), e4.text())
+            os.chmod(out, 0o555)                 # OUTPUT_DIR, once the lock file and runs/ are there: latest.new-<id>/
+            try:
+                e = e30(staged('s6', '6'), out, 'run6')
+            finally:
+                os.chmod(out, 0o755)
+            assert 'beside latest/: OUTPUT_DIR belongs to another user account' in e.message, e.text()
+            assert 'latest/ was not updated' in e.message and 'Excel' not in e.message, e.text()
+            assert state(out / 'runs' / 'run6') == '6' and state(out / 'latest') == '2'
+            os.chmod(out / 'runs' / 'run6', 0o555)     # "another account's" run with the same id
+            try:
+                e = e30(staged('s7', '7'), out, 'run6')
+            finally:
+                os.chmod(out / 'runs' / 'run6', 0o755)
+            assert 'could not replace runs/run6/rates.csv: runs/run6/ belongs to another user account' in e.message
+            assert 'Excel' not in e.message and state(out / 'runs' / 'run6') == '6', e.text()
+            os.chmod(out, 0o1755)                # the sticky bit: the OS lets only latest/'s owner move it
+
+            def sticky(src, dst, *a, **k):
+                if Path(src) == out / 'latest':
+                    raise PermissionError(errno.EPERM, 'Operation not permitted')
+                return real_replace(src, dst, *a, **k)
+            os.replace = sticky
+            try:
+                e = e30(staged('s8', '8'), out, 'run8')
+            finally:
+                os.replace = real_replace
+            assert 'could not replace latest/: OUTPUT_DIR has the sticky bit (chmod +t)' in e.message, e.text()
+            assert 'latest/ was not updated' in e.message and 'chmod -t OUTPUT_DIR' in e.fix, e.text()
+            assert 'umask' not in e.fix and state(out / 'runs' / 'run8') == '8' and state(out / 'latest') == '2'
+            emptied = out / 'latest.new-3-abcdef'      # another account's copy, emptied: only it may remove it
+
+            def keep(path, *a, **k):
+                if Path(path) != emptied:
+                    return real_rmtree(path, *a, **k)
+            emptied.mkdir()
+            PUB.shutil.rmtree = keep
+            try:
+                PUB.place_run(staged('s9', '9'), out, 'run9', out=notes.append)
+            finally:
+                PUB.shutil.rmtree = real_rmtree
+            assert state(out / 'latest') == '9' and len(notes) == 1 and emptied.name in notes[0], notes
+            assert 'OUTPUT_DIR has the sticky bit' in notes[0] and 'chmod -t OUTPUT_DIR' in notes[0], notes
+        finally:
+            PUB._EUID, PUB.RETRY_WAITS, os.replace, PUB.shutil.rmtree = euid, waits, real_replace, real_rmtree
+            os.chmod(out, 0o755)
+        return
+    # root: real user accounts in a folder they can reach
+    shared = Path(tempfile.mkdtemp(prefix='ipa_trends_shared_', dir='/tmp' if os.path.isdir('/tmp') else None))
+    os.chmod(shared, 0o755)
+    gid, uids = 4242, {'A': 5001, 'B': 5002, 'C': 5003}
+
+    def plant(out, name, who, mode):             # a copy of latest/ that a run of `who` left (it stopped midway)
+        (out / name).mkdir()
+        (out / name / 'rates.csv').write_text('left')
+        for p, m in ((out / name, mode), (out / name / 'rates.csv', mode & 0o666)):
+            os.chown(p, uids[who], gid)
+            os.chmod(p, m)
+
+    def turns(name, umasks, seq, owner=(0, gid), mode=0o2775, ids=None, before=None):
+        out = shared / name
+        out.mkdir()
+        os.chown(out, *owner)
+        os.chmod(out, mode)
+        results = []
+        for i, who in enumerate(seq):
+            if before and i in before:
+                before[i](out)                   # as root, between two runs
+            stage = staged(f'{name}_{i}', f'{who}{i}', base=shared)
+            os.chmod(stage, 0o755)
+            for f in stage.iterdir():
+                os.chmod(f, 0o644)
+            r, w = os.pipe()
+            pid = os.fork()
+            if pid == 0:                         # the child publishes as that account, and reports through the pipe
+                res = {}
+                try:
+                    os.close(r)
+                    os.setgroups([gid])
+                    os.setgid(gid)
+                    os.setuid(uids[who])
+                    os.umask(umasks[who])
+                    PUB.RETRY_WAITS = (0.05,)
+                    got = []
+                    try:
+                        PUB.place_run(stage, out, ids[i] if ids else f'run{i}_{who}', out=got.append)
+                        res = {'published': True, 'notes': got}
+                    except OutputError as e:
+                        res = {'published': False, 'code': e.code, 'message': e.message, 'fix': e.fix}
+                except BaseException as e:       # noqa: BLE001
+                    res = {'published': False, 'code': type(e).__name__, 'message': str(e)}
+                finally:
+                    os.write(w, json.dumps(res).encode())
+                    os._exit(0)
+            os.close(w)
+            with os.fdopen(r) as f:
+                res = json.loads(f.read() or '{}')
+            os.waitpid(pid, 0)
+            results.append((who, res, state(out / 'latest'), sorted(p.name for p in out.glob('latest.*'))))
+        return results
+    try:
+        got = turns('mixed', {'A': 0o002, 'B': 0o022}, 'ABAA')
+        assert [res.get('published') for _, res, _, _ in got] == [True] * 4, got
+        assert [held for _, _, held, _ in got] == ['A0', 'B1', 'A2', 'A3'], got
+        assert len(got[-1][3]) == 1 and got[-1][3][0].startswith('latest.old-'), got
+        assert all(any('belongs to another user account' in n and got[-1][3][0] in n for n in res['notes'])
+                   for _, res, _, _ in got[2:]), got
+        got = turns('reversed', {'A': 0o022, 'B': 0o002}, 'ABA')   # B may not write A's runs/ (0o2755)
+        (_, a0, _, _), (_, b1, held1, _), (_, a2, held2, _) = got
+        assert a0['published'] and a2['published'] and (held1, held2) == ('A0', 'A2'), got
+        assert not b1['published'] and b1['code'] == 'E30', b1
+        assert 'could not create runs/run1_B/: runs/ belongs to another user account' in b1['message'], b1
+        assert 'Excel' not in b1['message'] and 'latest/ was not changed' in b1['message'], b1
+        assert stat.S_IMODE((shared / 'reversed' / PUB.LOCK_NAME).stat().st_mode) == 0o644
+        # the sticky bit (3775): only latest/'s owner may move it, whatever the group, umask or ACLs
+        got = turns('sticky', {'A': 0o002, 'B': 0o002}, 'BAB', mode=0o3775,
+                    before={2: lambda out: plant(out, 'latest.new-1-abcdef', 'A', 0o2775)})
+        (_, b0, held0, _), (_, a1, held1, left1), (_, b2, held2, left2) = got
+        assert b0['published'] and not a1['published'] and a1['code'] == 'E30' and b2['published'], got
+        assert 'could not replace latest/: OUTPUT_DIR has the sticky bit (chmod +t)' in a1['message'], a1
+        assert 'latest/ was not updated' in a1['message'] and 'chmod -t OUTPUT_DIR' in a1['fix'], a1
+        assert 'umask' not in a1['fix'] and (held0, held1, held2) == ('B0', 'B0', 'B2') and left1 == [], got
+        assert state(shared / 'sticky' / 'runs' / 'run1_A') == 'A1', 'the failed run is incomplete in runs/'
+        assert left2 == ['latest.new-1-abcdef'] and len(b2['notes']) == 1, got     # emptied, but A's to remove
+        assert 'latest.new-1-abcdef/' in b2['notes'][0] and 'OUTPUT_DIR has the sticky bit' in b2['notes'][0], b2
+        # an OUTPUT_DIR that only A may write (A:4242 2755): B first, then without latest/ (only latest.old-<id>/)
+        copies = []
+        got = turns('owned', {'A': 0o002, 'B': 0o002}, 'BABA', owner=(uids['A'], gid), mode=0o2755,
+                    before={2: lambda out: os.rename(out / 'latest', out / 'latest.old-1-abcdef'),
+                            3: lambda out: copies.append(state(out / 'latest.old-1-abcdef'))})
+        (_, b0, _, _), (_, a1, held1, _), (_, b2, held2, left2), (_, a3, held3, left3) = got
+        assert not b0['published'] and a1['published'] and not b2['published'] and a3['published'], got
+        assert ('could not create .publish.lock in OUTPUT_DIR: OUTPUT_DIR belongs to another user account'
+                in b0['message']), b0
+        assert 'beside latest/: OUTPUT_DIR belongs to another user account' in b2['message'], b2
+        assert 'latest/ was not created' in b2['message'] and left2 == ['latest.old-1-abcdef'], got
+        assert copies == ['A1'] and state(shared / 'owned' / 'runs' / 'run2_B') == 'B2', copies
+        assert (held1, held2, held3) == ('A1', None, 'A3') and left3 == [], got
+        assert not [r for r in (b0, b2) if 'Excel' in r['message'] or 'umask 002' not in r['fix']], got
+        # one run_id (the same inputs and parameters) published by both: A's run folder (umask 022) stops B's run
+        got = turns('same_id', {'A': 0o022, 'B': 0o002}, 'AB', ids=['same', 'same'])
+        (_, a0, _, _), (_, b1, held1, _) = got
+        assert a0['published'] and not b1['published'] and held1 == 'A0', got
+        assert 'could not replace runs/same/rates.csv: runs/same/ belongs to another user account' in b1['message']
+        assert 'Excel' not in b1['message'] and state(shared / 'same_id' / 'runs' / 'same') == 'A0', b1
+        # a copy left by B in an OUTPUT_DIR owned by C, the account that runs: judged by the copy's own owner
+        got = turns('third', {'C': 0o002}, 'CC', owner=(uids['C'], gid),
+                    before={1: lambda out: plant(out, 'latest.old-1-abcdef', 'B', 0o2755)})
+        (_, c0, _, _), (_, c1, held1, left1) = got
+        assert c0['published'] and c1['published'] and held1 == 'C1' and left1 == ['latest.old-1-abcdef'], got
+        assert len(c1['notes']) == 1 and 'belongs to another user account' in c1['notes'][0], c1
+        assert 'Excel' not in c1['notes'][0] and 'sticky' not in c1['notes'][0], c1
+    finally:
+        shutil.rmtree(shared, ignore_errors=True)
+
+
+def test_leftover_notes_are_judged_while_the_lock_is_held():
+    """A copy of latest/ that a run could not delete is judged (another account's, or locked) from its own owner while
+    the publication lock is held, and named once the lock is released, unless the run that took the lock next has
+    deleted it by then. Before, it was judged after the lock was released, from what was there by then: a copy that
+    the next run had deleted was still named, and judged by OUTPUT_DIR's owner (which blamed Excel for a folder that
+    another account owned)."""
+    import contextlib
+    from ipa_trends import publish as PUB
+    d = Path(tempfile.mkdtemp())
+    for name in ('s0', 's1'):
+        (d / name).mkdir()
+        for f in ('rates.csv', 'manifest.json'):
+            (d / name / f).write_text(name)
+    out = d / 'out'
+    PUB.place_run(d / 's0', out, 'run0')
+    stuck = out / 'latest.old-1-abcdef'
+    stuck.mkdir()
+    (stuck / 'rates.csv').write_text('old')
+    notes, real_rmtree, real_lock, real_kind, held, judged = [], PUB.shutil.rmtree, PUB._publish_lock, \
+        PUB._left_kind, [False], []
+
+    def rmtree(path, *a, **k):                   # this run cannot delete it (a file in it is open, say)
+        if Path(path) != stuck:
+            return real_rmtree(path, *a, **k)
+
+    @contextlib.contextmanager
+    def then_the_next_run(output_dir):           # the next run takes the lock as soon as it is free, and can
+        with real_lock(output_dir):              # delete the copy
+            held[0] = True
+            try:
+                yield
+            finally:
+                held[0] = False
+        real_rmtree(stuck)
+
+    def kind(folder):                            # when, and on what, the copy is judged
+        judged.append((folder.name, held[0]))
+        return real_kind(folder)
+    PUB.shutil.rmtree, PUB._publish_lock, PUB._left_kind = rmtree, then_the_next_run, kind
+    try:
+        PUB.place_run(d / 's1', out, 'run1', out=notes.append)
+    finally:
+        PUB.shutil.rmtree, PUB._publish_lock, PUB._left_kind = real_rmtree, real_lock, real_kind
+    assert not stuck.exists() and (out / 'latest' / 'manifest.json').read_text() == 's1'
+    assert judged == [(stuck.name, True)], f'the copy was not judged (once) while the lock was held: {judged}'
+    assert not notes, f'a note names a copy that was deleted before it was written: {notes}'
+
+
+def test_a_leftover_copy_is_judged_by_its_owner_and_what_is_left_in_it():
+    """Why an earlier run's copy of latest/ could not be deleted: another account's copy is 'sticky' only when nothing
+    is left in it and OUTPUT_DIR has the sticky bit (only removing the folder itself was refused), and 'foreign' when
+    files are left in it (they could not be deleted either) or without the sticky bit; this account's own copy is
+    'locked' (a file in it is open), and so is every copy on Windows; a copy that is gone, None. Simulated: this
+    account is taken for another, so its own folders are another account's."""
+    import os
+    import shutil
+    from ipa_trends import publish as PUB
+    d = Path(tempfile.mkdtemp())
+    out = d / 'out'
+    empty, full, gone = out / 'latest.new-1-abcdef', out / 'latest.old-2-abcdef', out / 'latest.new-3-abcdef'
+    empty.mkdir(parents=True)
+    full.mkdir()
+    (full / 'rates.csv').write_text('left')
+    euid = PUB._EUID
+    try:
+        if os.name == 'posix':
+            PUB._EUID = lambda: os.stat(out).st_uid + 1             # another account's copies, in its OUTPUT_DIR
+            os.chmod(out, 0o1777)
+            assert (PUB._left_kind(empty), PUB._left_kind(full)) == ('sticky', 'foreign')
+            os.chmod(out, 0o755)
+            assert (PUB._left_kind(empty), PUB._left_kind(full)) == ('foreign', 'foreign')
+            assert PUB._left_kind(gone) is None
+            PUB._EUID = lambda: os.stat(out).st_uid                 # this account's own copies
+            os.chmod(out, 0o1777)
+            assert (PUB._left_kind(empty), PUB._left_kind(full)) == ('locked', 'locked')
+        PUB._EUID = None                                            # Windows: no owners to compare
+        assert (PUB._left_kind(empty), PUB._left_kind(full), PUB._left_kind(gone)) == ('locked', 'locked', None)
+    finally:
+        PUB._EUID = euid
+        os.chmod(out, 0o755)
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def test_a_symlinked_output_dir_is_judged_by_the_folder_it_points_to():
+    """An OUTPUT_DIR that is a symlink belongs to the account that owns the folder it points to, not to the account
+    that made the link: a run of that account that may not write there stops with an E30 naming OUTPUT_DIR as another
+    account's, never Excel. Before, the link's own owner was read, so the run was told a file was probably open in
+    Excel. Linux and macOS only; as root, the link is made another account's and this run is taken for it."""
+    import os
+    import shutil
+    from ipa_trends import publish as PUB
+    from ipa_trends.errors import OutputError
+    if os.name != 'posix':
+        return
+    d = Path(tempfile.mkdtemp())
+    link = d / 'out'
+    euid, waits = PUB._EUID, PUB.RETRY_WAITS
+    try:
+        if os.geteuid() == 0:                    # root may write anywhere: only the owner judged is checked
+            (d / 'real').mkdir()
+            os.symlink(d / 'real', link)
+            os.lchown(link, 4321, -1)
+            PUB._EUID = lambda: 4321
+            assert PUB._foreign(link / PUB.LOCK_NAME, link) == 'OUTPUT_DIR'
+            return
+        os.symlink('/', link)                    # '/' belongs to root, and this account may not write it
+        assert PUB._foreign(link / PUB.LOCK_NAME, link) == 'OUTPUT_DIR'
+        if os.access('/', os.W_OK):
+            return
+        (d / 's0').mkdir()
+        for f in ('rates.csv', 'manifest.json'):
+            (d / 's0' / f).write_text('s0')
+        PUB.RETRY_WAITS = ()
+        try:
+            PUB.place_run(d / 's0', link, 'run0')
+        except OutputError as e:
+            assert e.code == 'E30' and 'could not create .publish.lock in OUTPUT_DIR: OUTPUT_DIR belongs to another ' \
+                'user account' in e.message and 'Excel' not in e.message, e.text()
+        else:
+            raise AssertionError('a run published into a folder it may not write')
+    finally:
+        PUB._EUID, PUB.RETRY_WAITS = euid, waits
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def test_hand_made_copies_of_latest_are_kept():
+    """Only the package's own copies of latest/ (latest.new-<pid>-<6 hex digits>/, latest.old-...) are deleted, before
+    and after the swap: copies an analyst made by hand (latest.old/, latest.new_backup/, latest.old-2025-12-01/) stay,
+    with their files, and no note names them. Before, every folder whose name began with latest.new or latest.old was
+    deleted."""
+    from ipa_trends import publish as PUB
+    d = Path(tempfile.mkdtemp())
+    for name in ('s0', 's1', 's2'):
+        (d / name).mkdir()
+        for f in ('rates.csv', 'manifest.json'):
+            (d / name / f).write_text(name)
+    out = d / 'out'
+    PUB.place_run(d / 's0', out, 'run0')
+    mine = ('latest.old', 'latest.new_backup', 'latest.old-2025-12-01')
+    for name in mine:
+        (out / name).mkdir()
+        (out / name / 'my_notes.txt').write_text(name)
+    (out / 'latest.new-42-0a1b2c' / 'charts').mkdir(parents=True)  # left by a run that stopped midway
+    notes = []
+    PUB.place_run(d / 's1', out, 'run1', out=notes.append)
+    PUB.place_run(d / 's2', out, 'run2', latest=False, out=notes.append)
+    left = sorted(p.name for p in out.iterdir())
+    assert left == sorted([PUB.LOCK_NAME, 'latest', 'runs', *mine]), left
+    assert [(out / name / 'my_notes.txt').read_text() for name in mine] == list(mine) and not notes, notes
+    assert (out / 'latest' / 'manifest.json').read_text() == 's1'
 
 
 def test_notebook_error_codes():
@@ -1856,7 +2716,8 @@ def test_notebook_copy_keeps_only_what_the_scan_reads():
     assert formats == [['text/plain'], ['text/html'], ['text/plain'], ['text/plain'],
                        ['application/json', 'text/markdown'], ['text/html', 'text/plain']], formats
     notes = [o.data.get('text/plain') for o in code.outputs]
-    assert notes[0] == notes[2] == notes[3] == cli.LEFT_OUT and 'charts/' in cli.LEFT_OUT
+    assert notes[0] == notes[2] == cli.LEFT_OUT and 'charts/' in cli.LEFT_OUT
+    assert notes[3] == f'Image(value=...)\n{cli.LEFT_OUT}'            # readable text is kept, with the note after it
     assert code.outputs[2].metadata == {}                               # the PNG's size went with it
     assert code.outputs[1].data['text/html'] == '<p>Chart</p><img src="">'
     assert code.outputs[4].data['text/markdown'] == '- Deposit Door: higher ![x]()'
@@ -1882,6 +2743,55 @@ def test_notebook_copy_keeps_only_what_the_scan_reads():
     again = nbformat.read(str(d / 'plain.ipynb'), as_version=4)
     assert [c.source for c in again.cells] == [c.source for c in plain.cells]
     assert again.cells[1].outputs == plain.cells[1].outputs
+
+
+def test_notebook_copy_keeps_text_shown_as_written():
+    """The filed copy leaves out only what is drawn. An <svg> or a data: URI in Markdown code (a code span, a fenced
+    block), console output or an error message is kept as written; an <svg> that is not closed loses its start tag
+    only, not the rest of the cell; an output's readable text/plain is kept, the note after it. A data: URI or SVG
+    written with character references in an attribute or a Markdown link (src="&#100;ata:...") is left out. Code
+    that a renderer may read as HTML (inside raw HTML, after a link, a table cell, Pandoc's {=html}) is not kept."""
+    import nbformat
+    from ipa_trends import cli
+    out = nbformat.v4.new_output
+    png = 'iVBORw0KGgpGYWtlIFJlZ2lvbmFsIE1lZGljYWwgQ2VudGVyIDAwMQ=='       # stands for a PNG
+    note = 'Charts are saved as PNG files, not as `<svg>` files.\n\nNext steps:\n- send `latest/report.pdf`'
+    fence = 'SVG source:\n\n```html\n<svg width="10"><path d="M0 0"/></svg>\n```\n\nAfter the fence.'
+    bare = 'Charts are not saved as <svg> files.\n\nNext steps: send the report.'
+    mixed = f'`<svg>` and ![x](&#100;ata:image/png;base64,{png}) <svg><path d="M0 0"/></svg>'
+    drawn = '<svg><path d="M0 0"/></svg>'
+    as_html = [f'<div>\n`{drawn}`\n</div>', f'[x](`) {drawn} `', f'`{drawn}`{{=html}}', f'```{{=html}}\n{drawn}\n```',
+               f'| `a | {drawn} ` |\n|---|---|']
+    link = '<a title="Missing data: 3 months" href="https://example.org/?a=1&amp;b=2">notes</a>'
+    code = nbformat.v4.new_code_cell('show()')
+    code.outputs = [
+        out('error', ename='ValueError', evalue='bad value: data:text/csv,1,2',
+            traceback=['\x1b[0;31mValueError\x1b[0m: bad value: data:text/csv,1,2']),
+        out('stream', name='stdout', text='see data:text/csv,1,2 and <svg width=1> here\n'),
+        out('display_data', data={'text/plain': 'Eq(x, 2)', 'text/latex': '$x = 2$'}),
+        out('display_data', data={'image/png': png, 'text/plain': '<Figure size 640x480 with 1 Axes>'}),
+        out('display_data', data={'text/html': '<p>An unclosed <svg width=1> drawing</p><p>Kept after</p>'}),
+        out('display_data', data={'text/html': f'<img src="&#100;ata:image/png;base64,{png}" alt="chart">'
+                                               f'<img srcset="a.png 1x, &#x64;ata:image/png;base64,{png} 2x">'
+                                               '<iframe srcdoc="&lt;svg&gt;&lt;path d=&quot;M0 0&quot;/&gt;"></iframe>'
+                                               + link})]
+    nb = nbformat.v4.new_notebook()
+    nb.cells = [nbformat.v4.new_markdown_cell(t) for t in (note, fence, bare, mixed)] + [code]
+    nb.cells += [nbformat.v4.new_markdown_cell(t) for t in as_html]
+    path = Path(tempfile.mkdtemp()) / 'executed.ipynb'
+    nbformat.write(nb, str(path))
+    cli._prepare_filed_copy(path)
+    kept = nbformat.read(str(path), as_version=4)
+    nbformat.validate(kept)
+    assert [c.source for c in kept.cells[:3]] == [note, fence, bare.replace('<svg>', cli.SVG_LEFT_OUT)]
+    assert kept.cells[3].source == f'`<svg>` and ![x]() {cli.SVG_LEFT_OUT}'
+    assert [c.source for c in kept.cells[5:]] == [t.replace(drawn, cli.SVG_LEFT_OUT) for t in as_html]
+    o = kept.cells[4].outputs
+    assert o[0] == code.outputs[0] and o[1] == code.outputs[1]           # the error and the stream as they were
+    assert o[2].data == {'text/plain': f'Eq(x, 2)\n{cli.LEFT_OUT}'} and o[3].data == {'text/plain': cli.LEFT_OUT}
+    assert o[4].data['text/html'] == f'<p>An unclosed {cli.SVG_LEFT_OUT} drawing</p><p>Kept after</p>'
+    assert o[5].data['text/html'] == '<img src="" alt="chart"><img srcset=""><iframe srcdoc=""></iframe>' + link
+    assert png[:16] not in path.read_text(encoding='utf-8')
 
 
 def test_notebook_engine_publishes_after_the_scan():
@@ -1951,6 +2861,31 @@ def test_notebook_engine_publishes_after_the_scan():
             sys.modules.pop('papermill', None)
         else:
             sys.modules['papermill'] = saved[1]
+
+
+def test_only_if_new_runs_when_latest_cannot_be_looked_at():
+    """--only-if-new: when latest/manifest.json cannot even be looked at (OUTPUT_DIR lies below a folder this account
+    may not search, where Path.exists raises PermissionError), the latest run is taken as not published, so the run
+    goes ahead and publishing stops it with an E30 that names the folder; before, the check itself stopped the run
+    with E99. Simulated by making Path.exists raise; on POSIX, not as root, also with a real folder of mode 0."""
+    import os
+    import types
+    from unittest import mock
+    from ipa_trends import cli
+    d = Path(tempfile.mkdtemp())
+    P = types.SimpleNamespace(output_dir=d / 'locked' / 'out')
+
+    def refused(self, *args, **kwargs):
+        raise PermissionError(13, 'Permission denied', str(self))
+    with mock.patch.object(Path, 'exists', refused):
+        assert cli._already_published(P) is False
+    if os.name == 'posix' and os.geteuid() != 0:          # root may search any folder
+        (d / 'locked').mkdir()
+        os.chmod(d / 'locked', 0)
+        try:
+            assert cli._already_published(P) is False
+        finally:
+            os.chmod(d / 'locked', 0o700)
 
 
 def test_notebook_only_if_new_reads_the_notebook_parameters():
@@ -2074,6 +3009,63 @@ def test_notebook_only_if_new_reads_the_notebook_parameters():
             cli.NOTEBOOK = saved[4]
 
 
+def test_notebook_only_if_new_never_skips_code_that_can_set_a_parameter():
+    """--only-if-new with --engine notebook never skips a notebook whose other cells can set a parameter without an
+    assignment the command line can read: a magic other than %matplotlib, %load_ext, %autoreload and %config (%run of
+    a parameter file, %time around an assignment, a cell magic), a call to exec, eval, globals, locals, vars, setattr,
+    __import__ or get_ipython, or a module imported under an ALL-CAPS name (the notebook stops on it, E22); nor one
+    that reaches the notebook's namespace another way (__main__.N_BOOT = 400, a __dict__, a frame's f_globals, a
+    function's __globals__) or uses those functions under another name (run = exec). The committed notebook, whose
+    run cell hands globals() to config.collect, is still read, and so are those magics and ordinary code."""
+    import shutil
+    import nbformat
+    from ipa_trends import cli
+    d = Path(tempfile.mkdtemp())
+
+    def read(name, source):
+        path = d / f'{name}.ipynb'
+        shutil.copy(TRENDS / 'ticket_trends.ipynb', path)
+        nb = nbformat.read(str(path), as_version=4)
+        if source is not None:
+            cell = next(c for c in nb.cells if 'parameters' in c.metadata.get('tags', []))
+            nb.cells.insert(nb.cells.index(cell) + 1, nbformat.v4.new_code_cell(source))
+        nbformat.write(nb, str(path))
+        return cli._cell_parameters(path)
+    assert read('committed', None) == CFG.DEFAULTS
+    assert read('kept_magics', '%matplotlib inline\n%load_ext autoreload\n%autoreload 2\n'
+                               "%config InlineBackend.figure_format = 'retina'\n!echo ok") == CFG.DEFAULTS
+    assert read('collect', 'params = config.collect(globals())') == CFG.DEFAULTS
+    assert read('ordinary', "import pandas as pd\nfrom IPython.display import display\ndf = pd.DataFrame({'a': [1]})\n"
+                            "df.columns = ['b']\nif __name__ == '__main__':\n    display(df)") == CFG.DEFAULTS
+    for name, source in (('run', '%run monthly_params.py'),
+                         ('time', "%time RERUN_FREQUENCY = 'monthly'"),
+                         ('indented', 'if True:\n    %run monthly_params.py'),
+                         ('cell_magic', "%%capture\nprint('quiet')"),
+                         ('exec', "exec(\"RERUN_FREQUENCY = 'monthly'\")"),
+                         ('eval', "eval('1 + 1')"),
+                         ('globals_update', "globals().update(RERUN_FREQUENCY='monthly')"),
+                         ('globals_item', "globals()['RERUN_FREQUENCY'] = 'monthly'"),
+                         ('locals', "locals()['N_BOOT'] = 400"),
+                         ('vars', 'vars().update(N_BOOT=400)'),
+                         ('setattr', "import sys\nsetattr(sys.modules[__name__], 'N_BOOT', 400)"),
+                         ('import', "__import__('settings')"),
+                         ('get_ipython', "get_ipython().run_line_magic('run', 'monthly_params.py')"),
+                         ('collect_exec', "config.collect(exec(\"N_BOOT = 400\"))"),
+                         ('module_alias', 'import numpy as NP'),
+                         ('main_attribute', 'import __main__\n__main__.N_BOOT = 400'),
+                         ('modules_attribute', 'import sys\nsys.modules[__name__].N_BOOT = 400'),
+                         ('del_attribute', 'import sys\ndel sys.modules[__name__].N_BOOT'),
+                         ('main_dict', "import sys\nsys.modules['__main__'].__dict__.update(N_BOOT=400)"),
+                         ('frame_globals', "import sys\nsys._getframe().f_globals['N_BOOT'] = 400"),
+                         ('function_globals', "def f():\n    pass\nf.__globals__['N_BOOT'] = 400"),
+                         ('dunder_setattr', "import sys\nsys.modules[__name__].__setattr__('N_BOOT', 400)"),
+                         ('exec_alias', "run = exec\nrun('N_BOOT = 400')"),
+                         ('exec_import_alias', "from builtins import exec as run\nrun('N_BOOT = 400')"),
+                         ('builtins_getattr', "import builtins\ngetattr(builtins, 'exec')('N_BOOT = 400')"),
+                         ('ipython_alias', "from IPython import get_ipython as ip\nip().user_ns['N_BOOT'] = 400")):
+        assert read(name, source) is None, name
+
+
 def test_notebook_show_says_where_the_outputs_are():
     """The notebook says '(also copied to latest/)' only when latest/ was replaced; a back-run says it was not, and
     so does a run that is not ready to distribute, which names its run folder instead."""
@@ -2142,14 +3134,23 @@ def test_privacy_allow_never_covers_an_identifier():
 
 
 def test_privacy_counts_short_and_numeric_account_names():
-    """Every account name counts, whatever its length: a three-letter account typed into REPORT_TITLE, or a fully
-    numeric account name inside a label, stops publication (P01) with nothing published. Text accounts match whole
-    words; numeric ones whole cells and tokens of four or more digits. Cities, locations and notes keep the length and
-    digit filters, and no account is exempt, by the trusted words or by PRIVACY_ALLOW."""
+    """Account names count from one character: a three-letter account typed into REPORT_TITLE, or a fully numeric
+    account name of five digits inside a label, stops publication (P01) with nothing published. Text accounts match
+    whole words; numeric ones whole cells and tokens of four or more digits. Two kinds of short account name cannot be
+    told apart from what the package writes, so they are left out and only counted in the manifest: a one-word name of
+    one to three characters that is one of the package's exempt short words, the short words its outputs hold (an
+    account named 'IPA', the client's own name, which the default title and the input file names hold, stopped every
+    run), and a number of one to three digits (an Account Name cell holding 0 stopped every run on a chart's tick
+    label). A short word that only the package's code, docstrings or console messages hold ('Abc', 'BH', and 'MIT'
+    now that W09's fix names no team), or REQUEST_TYPES_LOCAL, is not one of them: such accounts are looked for.
+    Cities, locations and notes keep the length and digit filters, and no other account is exempt, by the trusted words
+    or by PRIVACY_ALLOW. A third kind, a name made only of generated formats ('2019'), is left out too:
+    test_privacy_finds_names_holding_a_year."""
+    import json
     from ipa_trends.errors import PrivacyError
     d = Path(tempfile.mkdtemp())
-    real = PRIV.real_sets({'Fake Memorial Hospital 017', 'Zqx', '40917', '417'}, {'FT9000123'}, set(),
-                          {'text': {'Zqx', 'Ada', 'Testville 05', '2207'}, 'digit': {'10098'}})
+    real = PRIV.real_sets({'Fake Memorial Hospital 017', 'Zqx', '40917', '417', 'IPA', '0', '#12'}, {'FT9000123'},
+                          set(), {'text': {'Zqx', 'Ada', 'Testville 05', '2207'}, 'digit': {'10098'}})
 
     def published(out, models, **params):
         P = CFG.resolve({'OUTPUT_DIR': str(d / out), 'MAKE_CHARTS': False, 'MAKE_REPORT': False, **params})
@@ -2164,17 +3165,42 @@ def test_privacy_counts_short_and_numeric_account_names():
         paths, e = published(out, models, **params)
         assert e is not None and e.code == 'P01' and e.exit_code == 1, f'{what} was published'
         assert not (d / out / 'runs').exists() and not (d / out / 'latest').exists(), what
-    paths, e = published('clean', ['LVD-Remote-2.0', 'Zqxa 4091'], REPORT_TITLE='Service-ticket trends')
+    # the default title ('IPA service-ticket trends'), the input file names and whole cells '0' and '12' publish
+    paths, e = published('clean', ['LVD-Remote-2.0', 'Zqxa 4091', '0', '12'])
     assert e is None and paths['latest_dir'].exists(), e
+    text = (paths['run_dir'] / 'manifest.json').read_text()
+    assert 'IPA service-ticket trends' in text and 'IPA_CaseHistory' in text
+    assert json.loads(text)['privacy']['hits'] == 0
+    assert json.loads(text)['privacy']['account_names_left_out'] == {'short_trusted_words': 1, 'short_numbers': 3,
+                                                                     'like_generated_labels': 0}
     s = PRIV.output_strings(real, CFG.resolve({'PRIVACY_ALLOW': ['Zqx']}))
-    assert 'zqx' in s['text'] and {'40917', '417'} <= s['digit'] and not {'ada', '2207'} & (s['text'] | s['digit'])
+    assert 'zqx' in s['text'] and '40917' in s['digit'] and not {'ada', '2207'} & (s['text'] | s['digit'])
+    assert not {'ipa', '417', '0', '12'} & (s['text'] | s['digit']), s
     hits = {t: PRIV.scan_texts([t], s, 'x') for t in ('Trends for Zqx', 'ZQX-2 site', 'zqxa', 'model LVD 40917',
-                                                      '40917', '409170', '417', 'model 417', '2207 visits')}
-    assert {t for t, h in hits.items() if h} == {'Trends for Zqx', 'ZQX-2 site', 'model LVD 40917', '40917',
-                                                 '417'}, hits
-    word = PRIV.real_sets({'All'}, set(), set(), {'text': {'All'}})          # an account named like a package word
-    assert 'all' in PRIV.trusted_vocabulary(CFG.resolve())
-    assert 'all' in PRIV.output_strings(word, CFG.resolve({'PRIVACY_ALLOW': ['All']}))['text']
+                                                      '40917', '409170', '417', 'model 417', '2207 visits',
+                                                      'IPA service-ticket trends', '0', '12', 'the previous 12 months')}
+    assert {t for t, h in hits.items() if h} == {'Trends for Zqx', 'ZQX-2 site', 'model LVD 40917', '40917'}, hits
+    # an account name of four or more characters counts even when it equals a trusted word, PRIVACY_ALLOW or not
+    word = PRIV.real_sets({'Fleet', 'All'}, set(), set(), {'text': {'All'}})
+    assert {'fleet', 'all'} <= PRIV.trusted_vocabulary(CFG.resolve())
+    s = PRIV.output_strings(word, CFG.resolve({'PRIVACY_ALLOW': ['Fleet', 'All']}))
+    assert 'fleet' in s['text'] and 'all' not in s['text'], s
+    assert s['left_out'] == {'short_trusted_words': 1, 'short_numbers': 0, 'like_generated_labels': 0}, s['left_out']
+    # only the package's exempt short words are left out: not a word that only its code, docstrings or console messages
+    # hold (abc, bh, mit), nor a Category of REQUEST_TYPES_LOCAL, which the analyst copies from the export
+    local = d / 'local.csv'
+    local.write_text('trouble_code,category,group\nSoftware,Kyo,Software\n')
+    P = CFG.resolve({'REQUEST_TYPES_LOCAL': str(local)})
+    assert {'abc', 'bh', 'mit'} <= PRIV.package_words() and 'kyo' in PRIV.trusted_vocabulary(P)
+    short = PRIV.real_sets({'Abc', 'BH', 'Zac', 'MIT', 'TD', 'Kyo', 'IPA', 'All', 'Q3', 'SAM', 'W04', '3M'}, set(),
+                           set(), {})
+    s = PRIV.output_strings(short, P)
+    assert {'abc', 'bh', 'zac', 'mit', 'td', 'kyo'} <= s['text'], s['text']
+    assert not {'ipa', 'all', 'q3', 'sam', 'w04', '3m'} & s['text'], s['text']
+    assert s['left_out'] == {'short_trusted_words': 6, 'short_numbers': 0, 'like_generated_labels': 0}, s['left_out']
+    hits = {t: PRIV.scan_texts([t], s, 'x') for t in ('Trends for Abc', 'Model LVD BH', 'MIT', 'Kyo: higher',
+                                                      'IPA service-ticket trends', 'all tickets', '2026 Q3', 'SAM')}
+    assert {t for t, h in hits.items() if h} == {'Trends for Abc', 'Model LVD BH', 'MIT', 'Kyo: higher'}, hits
 
 
 def test_privacy_label_for_a_blank_account_is_not_a_name():
@@ -2192,6 +3218,279 @@ def test_privacy_label_for_a_blank_account_is_not_a_name():
         raise AssertionError(f'a list with a blank Account Name stopped: {e.code} {e.message}') from None
     assert paths['latest_dir'].exists() and 'no account' not in real['text'] | real['accounts']
     assert 'fake memorial hospital 017' in real['accounts']
+
+
+def test_privacy_finds_names_holding_a_year():
+    """Years and the other generated formats are masked only where digit identifiers are matched: a text name keeps
+    them, so an account name holding a year-like number or a cadence code is found in a title, in a table cell and in
+    REPORT_TITLE (P01, nothing published). They were masked out of every output, so such names were never found. A
+    name made only of generated formats ('2019', '#2019', 'FY2026', '36M') cannot be told apart from the package's own
+    labels: it is left out and counted under like_generated_labels ('3M', a cadence code, is a short trusted word).
+    Digit identifiers still meet the masked text: a case number equal to a year is not a hit."""
+    import json
+    from ipa_trends.errors import PrivacyError
+    P = CFG.resolve()
+    names = ['Fake Memorial Hospital 2017', 'Fake Store #2045', 'Fake Vision 2020 Eye Center', '24M Fake Health Care']
+    real = PRIV.real_sets(set(names) | {'2019', '#2019', 'FY2026', '36M', '3M'}, set(), {'2019', '90000042'},
+                          {'text': {'FY2026', 'Room 2019'}, 'digit': set()})
+    s = PRIV.output_strings(real, P)
+    for name in names:
+        assert PRIV.scan_texts([f'Trends for {name}'], s, 'title') == {'title': 1}, name
+        table = pd.DataFrame({'issue': ['Door', f'{name} / Door'], 'tickets': [4, 3]})
+        assert PRIV.scan_frame(table, s, 'changes') == {'changes.issue': 1}, name
+    assert PRIV.scan_texts(['trends for FAKE STORE 2045'], s, 'x') == {'x': 1}
+    assert s['left_out'] == {'short_trusted_words': 1, 'short_numbers': 0, 'like_generated_labels': 3}, s['left_out']
+    assert not {'2019', 'fy2026', '36m', '3m'} & s['text'] and s['digit'] == {'2019', '90000042'}, s   # case numbers
+    for text in ('2026 Q3 against FY2026', '36M of history', 'run 2026-11-14_3M_9987c8ce',
+                 'generated 2026-11-14T10:22:33', '2019', 'Before 2019'):
+        assert PRIV.scan_texts([text], s, 'x') == {}, text
+    assert PRIV.scan_frame(pd.DataFrame({'note': ['2019', 'case 90000042']}), s, 't') == {'t.note': 1}
+    assert 'room 2019' in s['text'] and PRIV.scan_texts(['seen in Room 2019'], s, 'x') == {'x': 1}
+    # publish.publish: the name typed into REPORT_TITLE stops publication; '2019' alone is counted in the manifest
+    d = Path(tempfile.mkdtemp())
+    try:
+        _published(CFG.resolve({'OUTPUT_DIR': str(d / 'title'), 'MAKE_CHARTS': False, 'MAKE_REPORT': False,
+                                'REPORT_TITLE': 'Trends for Fake Memorial Hospital 2017'}), real)
+        raise AssertionError('an account name ending in a year was published in REPORT_TITLE')
+    except PrivacyError as e:
+        assert e.code == 'P01' and not (d / 'title' / 'runs').exists() and not (d / 'title' / 'latest').exists()
+    paths = _published(CFG.resolve({'OUTPUT_DIR': str(d / 'clean'), 'MAKE_CHARTS': False, 'MAKE_REPORT': False}),
+                       PRIV.real_sets({'2019', 'Fake Memorial Hospital 2017'}, set(), set(), {}))
+    left_out = json.loads((paths['run_dir'] / 'manifest.json').read_text())['privacy']['account_names_left_out']
+    assert left_out == {'short_trusted_words': 0, 'short_numbers': 0, 'like_generated_labels': 1}, left_out
+
+
+def test_privacy_plain_text_is_not_looked_for():
+    """The equipment list's address, city, location and notes are not looked for when every word of them is a word the
+    package can write, a number or a generated format: such a cell cannot be told apart from the dates, period and
+    cohort labels and sentences of the outputs, which the scan reads with their years since names holding a year are
+    matched whole. A word that only a docstring holds does not make a cell plain. Account names and identifiers are
+    looked for all the same: a phone number made only of digits groups, an account named like a date (left out and
+    counted), and an address holding a year. Strings made only of generated formats are not looked for either, in any
+    order ('2026-01-01T09:30:00', where the year sits inside a timestamp)."""
+    P = CFG.resolve()
+    plain = ['2026-01-01', '2026-01-01T09:30:00', '2026 Q3', 'Q3 2025', 'Sep 2026', 'Jul-Sep 2026', '2026-11',
+             'Training 2016', 'Before 2016', 'Main Floor', 'FY2027 Q1', '36M']
+    docs_only = sorted(w for w in PRIV.package_words() - PRIV.written_words() - PRIV.account_safe_words()
+                       - PRIV.request_type_words(PRIV.REQUEST_TYPES) if w.isalpha() and len(w) >= 4)[0]
+    looked = ['2045 Fakewood Street', 'Room 2019', f'{docs_only.title()} 2016']
+    real = PRIV.real_sets({'Fake Memorial Hospital 2017', '2026-01-01'}, {'617-555-0100', 'FY2031', 'FY2031A'}, set(),
+                          {'text': set(plain) | set(looked), 'digit': set()})
+    s = PRIV.output_strings(real, P)
+    assert not {PRIV.name_key(x) for x in plain} & s['text'], sorted({PRIV.name_key(x) for x in plain} & s['text'])
+    assert {PRIV.name_key(x) for x in looked} <= s['text'], (sorted(s['text']), looked)
+    assert {'617 555 0100', 'fy2031a', 'fake memorial hospital 2017'} <= s['text'] and 'fy2031' not in s['text']
+    assert s['left_out'] == {'short_trusted_words': 0, 'short_numbers': 0, 'like_generated_labels': 1}, s['left_out']
+    assert PRIV.like_generated('2026-01-01T09:30:00') and PRIV.like_generated('2026-01-01')
+    assert not PRIV.like_generated('Store 2026-01-01')
+    out = pd.DataFrame({'period_start': ['2026-01-01', '2026-07-01'], 'label': ['2026 Q1', 'Jul-Sep 2026'],
+                        'sentence': ['Training: 2016-18 installs stand out', 'Sep 2026 against Q3 2025'],
+                        'run_id': ['2026-11-14_3M_9987c8ce', '2026-11-14_3M_9987c8ce']})
+    assert PRIV.scan_frame(out, s, 'rates') == {}, PRIV.scan_frame(out, s, 'rates')
+    for text in ('seen at 2045 Fakewood Street', 'Room 2019 call-outs', f'{docs_only} 2016 rates',
+                 'call 617-555-0100', 'Trends for Fake Memorial Hospital 2017'):
+        assert PRIV.scan_texts([text], s, 'x') == {'x': 1}, text
+
+
+def test_privacy_folds_accents_width_and_case():
+    """Real strings and outputs are folded the same way before they are compared (NFKC, accents dropped, case folded),
+    so an accented name typed without its accents, stored decomposed (NFD), typed in fullwidth letters or with its
+    sharp s written ss (casefold, which lower() does not do) is found. The
+    one-to-three-character rule applies to the folded name ('Allé' has four letters; it is not the trusted word
+    'all'), and a name in another script, which the verbatim normaliser would drop, is matched as a substring of the
+    folded text, whitespace collapsed, in free text and table cells."""
+    import unicodedata
+    P = CFG.resolve()
+    nfd = unicodedata.normalize('NFD', 'Lévis')
+    for name, typed in (('Lévis', 'Trends for Levis'), ('Levis', 'Trends for Lévis'), (nfd, 'Trends for Lévis'),
+                        ('Lévis', f'Trends for {nfd}'), ('ＢＨ', 'Trends for BH'), ('BH', 'Trends for ＢＨ'),
+                        ('Allé', 'Trends for Alle'),
+                        ('Hôtel-Dieu Fictif de Lévis', 'Trends for HOTEL-DIEU FICTIF DE LEVIS'),
+                        ('Fake Łódź Clinic', 'Trends for Fake Lodz clinic'),
+                        ('Fake Acme™ Clinic', 'Trends for Fake Acme Clinic'),
+                        ('Fakestraße Klinik', 'Trends for FAKESTRASSE KLINIK'),
+                        ('ВН', 'Trends for вн'), ('架空記念病院', 'Trends for 架空記念病院 East'),
+                        ('Clinique Север', 'clinique  СЕВЕР: higher')):
+        s = PRIV.output_strings(PRIV.real_sets({name}, set(), set(), {'text': set(), 'digit': set()}), P)
+        assert PRIV.scan_texts([typed], s, 'title') == {'title': 1}, (name, typed)
+        assert s['left_out'] == {'short_trusted_words': 0, 'short_numbers': 0, 'like_generated_labels': 0}, name
+    s = PRIV.output_strings(PRIV.real_sets({'ВН', '架空記念病院', 'Ｑ３'}, set(), set(),
+                                           {'text': {'架空市役所前', '東京'}, 'digit': set()}), P)
+    assert s['script'] == {'вн', '架空記念病院', '架空市役所前'}, s['script']       # '東京': under four characters
+    assert s['left_out'] == {'short_trusted_words': 1, 'short_numbers': 0, 'like_generated_labels': 0}, s['left_out']
+    assert PRIV.scan_texts(['Trends for BH', 'Q3 call-outs'], s, 'x') == {}           # Latin BH is not Cyrillic ВН
+    table = pd.DataFrame({'member': ['LVD-Remote-2.0', 'seen at 架空市役所前'], 'stratum': ['架空記念病院', 'ВН']})
+    assert PRIV.scan_frame(table, s, 'strata') == {'strata.member': 1, 'strata.stratum': 2}
+    assert PRIV.redact('ticket at 架空記念病院 today', s) == 'ticket at [redacted] today'
+
+
+_HOLE = 'Zqzq9'                       # stands for a formatted value: a fragment that touches it is not taken for a word
+_PASS_THROUGH = {'next', 'str', 'sorted', 'list', 'tuple', 'set'}
+_TEXT_ARGS = (ast.Constant, ast.JoinedStr, ast.IfExp, ast.BinOp, ast.BoolOp)
+
+
+def _assigned(node):
+    """{name: [value nodes]} for the names assigned anywhere under `node`, including the targets of for loops and
+    comprehensions (`for col, fill, label in (('account', NO_ACCOUNT, 'Account Name'), ...)` binds label to each
+    row's third element, and `for x in names` binds x to what names holds) and what is added to a list or set
+    (`parts.append(f'{where[span]}, ...')`)."""
+    out = {}
+    for n in ast.walk(node):
+        if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and isinstance(n.func.value, ast.Name) \
+                and n.func.attr in ('append', 'extend', 'add', 'insert') and n.args:
+            out.setdefault(n.func.value.id, []).append(n.args[-1])
+            continue
+        if isinstance(n, (ast.For, ast.AsyncFor, ast.comprehension)):
+            rows = n.iter.elts if isinstance(n.iter, (ast.Tuple, ast.List, ast.Set)) else [n.iter]
+            for row in rows:
+                if isinstance(n.target, ast.Name):
+                    out.setdefault(n.target.id, []).append(row)
+                elif isinstance(n.target, (ast.Tuple, ast.List)) and isinstance(row, (ast.Tuple, ast.List)) \
+                        and len(row.elts) == len(n.target.elts):
+                    for name, v in zip(n.target.elts, row.elts):
+                        if isinstance(name, ast.Name):
+                            out.setdefault(name.id, []).append(v)
+            continue
+        targets = n.targets if isinstance(n, ast.Assign) else [n.target] if isinstance(
+            n, (ast.AugAssign, ast.AnnAssign, ast.NamedExpr)) and getattr(n, 'value', None) is not None else []
+        for t in targets:
+            for name in [t] if isinstance(t, ast.Name) else getattr(t, 'elts', []):
+                if isinstance(name, ast.Name):
+                    out.setdefault(name.id, []).append(n.value)
+    return out
+
+
+def _texts(node, scope, mod, seen):
+    """The texts an expression can produce, read statically: string constants, f-strings (each formatted value read
+    on its own and replaced by _HOLE), + and % with text, conditional expressions, 'or' defaults, lists and
+    comprehensions, dict values, joins, subscripts of a text list or dict, a few builtins that pass their argument
+    through (next, str, sorted...), names assigned (or bound by a for loop) in the same function or at module level,
+    and the module's own functions it calls (their text arguments and return values). Anything else (data, attributes,
+    other calls) adds nothing."""
+    def go(n, sc=scope):
+        return _texts(n, sc, mod, seen)
+    if isinstance(node, ast.Constant):
+        return [node.value] if isinstance(node.value, str) else []
+    if isinstance(node, ast.JoinedStr):
+        parts, inner = [], []
+        for v in node.values:
+            parts.append(v.value if isinstance(v, ast.Constant) else _HOLE)
+            inner += [] if isinstance(v, ast.Constant) else go(v.value)
+        return [''.join(parts)] + inner
+    if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Mod)):
+        return go(node.left) + go(node.right)
+    if isinstance(node, ast.IfExp):
+        return go(node.body) + go(node.orelse)
+    if isinstance(node, ast.BoolOp):
+        return [t for v in node.values for t in go(v)]
+    if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+        return [t for v in node.elts for t in go(v)]
+    if isinstance(node, ast.Dict):                     # W04's where = {'latest': f'in {latest_label}', ...}
+        return [t for v in node.values for t in go(v)]
+    if isinstance(node, (ast.ListComp, ast.SetComp, ast.GeneratorExp)):
+        return go(node.elt) + [t for g in node.generators for t in go(g.iter)]
+    if isinstance(node, ast.Subscript):
+        return go(node.value)
+    if isinstance(node, ast.Name):
+        sc = scope if node.id in scope else mod['names']
+        if (id(sc), node.id) in seen:
+            return []
+        seen.add((id(sc), node.id))
+        return [t for v in sc.get(node.id, []) for t in go(v, sc)]
+    if isinstance(node, ast.Call):
+        f, args = node.func, list(node.args) + [k.value for k in node.keywords]
+        if isinstance(f, ast.Attribute) and f.attr in ('join', 'format'):
+            return go(f.value) + [t for a in args for t in go(a)]
+        if isinstance(f, ast.Name) and f.id in _PASS_THROUGH:
+            return [t for a in args for t in go(a)]
+        if isinstance(f, ast.Name) and f.id in mod['functions']:
+            out = [t for a in args if isinstance(a, _TEXT_ARGS) for t in go(a)]
+            if ('def', f.id) not in seen:
+                seen.add(('def', f.id))
+                fn = mod['functions'][f.id]
+                sc = _assigned(fn)
+                out += [t for r in ast.walk(fn) if isinstance(r, ast.Return) and r.value is not None
+                        for t in go(r.value, sc)]
+            return out
+    return []
+
+
+def test_privacy_short_words_the_package_writes_are_exempt():
+    """Every short word (one to three characters, a letter among them, normalised as the scan normalises: folded, then
+    fleet_exposure.norm) of these package texts is one that a one-word account name may equal without being looked for
+    (privacy.account_safe_words); otherwise an account so named stops every run that writes the text (an account named
+    MIT stopped every run where W09 fired, one named Six every 2-month run). What is read:
+    - warnings: the message and fix of every Warnings.add call in the package's modules, and W04's rewrite of an
+      earlier W04 (w.update), read statically (_texts): constants, f-string parts, conditional expressions, 'or'
+      defaults, joins, names assigned in the same function or at module level (W13's inputs.DATE_FORMATS), and the
+      module's own functions they call (W28's respelling_note);
+    - cadence: the code, noun, plural, adjective and variation of every cadence of 1 to 24 months and of explicit
+      edges, the report's kind ('Report every 5 months'), 'the previous N ...' for N up to 24, every baseline phrase
+      (compare.baseline_phrase, report._baseline_phrase), and the period and install-cohort labels;
+    - the notebook's own text that the filed copy keeps (notebook_text.INTRO, RUN and OUTRO), and the notes the filed
+      copy writes in place of the parameters and of what it leaves out (cli).
+    Values filled in at run time (counts, labels from the data, DATE_FORMAT as the analyst set it) and the report's,
+    email's and charts' other sentences are not read here: run_tests.py publishes runs that write them and fails when
+    one writes another short word of the package's."""
+    from ipa_trends import cli
+    from ipa_trends import notebook_text as NBT
+    from ipa_trends import report as REP
+    texts = []
+    for p in sorted((TRENDS / 'ipa_trends').glob('*.py')):
+        tree = ast.parse(p.read_text(encoding='utf-8'))
+        top = ast.Module(body=[n for n in tree.body if isinstance(n, (ast.Assign, ast.AnnAssign))], type_ignores=[])
+        mod = {'names': _assigned(top), 'functions': {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}}
+        for fn in [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]:
+            scope = _assigned(fn)
+            for node in ast.walk(fn):
+                if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)):
+                    continue
+                if (node.func.attr == 'add' and node.args and isinstance(node.args[0], ast.Constant)
+                        and re.fullmatch(r'W\d\d', str(node.args[0].value))):
+                    where, args = node.args[0].value, node.args[1:] + [k.value for k in node.keywords
+                                                                       if k.arg != 'blocking']
+                elif node.func.attr == 'update' and {k.arg for k in node.keywords} & {'message', 'fix'}:
+                    where, args = 'W04 rewrite', [k.value for k in node.keywords if k.arg in ('message', 'fix')]
+                else:
+                    continue
+                texts += [(f'{p.name} {where}', t) for a in args for t in _texts(a, scope, mod, set())]
+            if p.name == 'cli.py' and fn.name == '_prepare_filed_copy':
+                texts += [('filed notebook', t) for n in ast.walk(fn) if isinstance(n, ast.Assign)
+                          and any(isinstance(x, ast.Attribute) and x.attr == 'source' for x in n.targets)
+                          for t in _texts(n.value, scope, mod, set())]
+    codes = {w.split()[1] for w, _ in texts if w.split()[1].startswith('W')}
+    assert len(codes) >= 25 and {'W04', 'W09', 'W13', 'W28'} <= codes, sorted(codes)
+    assert any(w == 'filed notebook' for w, _ in texts) and any(w.endswith('W04 rewrite') for w, _ in texts)
+    texts += [('notebook', t) for t in (NBT.INTRO, NBT.RUN, NBT.OUTRO, cli.LEFT_OUT, cli.ATTACHMENTS_LEFT_OUT,
+                                        cli.SVG_LEFT_OUT)]
+    for c in [CAD.Cadence(n) for n in range(1, 25)] + [
+            CAD.CustomPeriods(3, edges=(T('2025-01-01'), T('2025-07-01'), T('2026-01-01')))]:
+        where = f'cadence {c.months}' + (' edges' if isinstance(c, CAD.CustomPeriods) else '')
+        texts += [(where, t) for t in (c.canonical, c.noun, c.plural, c.adjective, c.variation, REP._kind(c))]
+        for k in range(1, 25):
+            texts.append((where, c.previous(k)))
+            texts += [(where, f(c, used, k)) for used in range(k + 1)
+                      for f in (CMP.baseline_phrase, REP._baseline_phrase)]
+        if not isinstance(c, CAD.CustomPeriods):
+            for ysm, named, anchor in ((1, 'end', None), (4, 'end', None), (10, 'start', None),
+                                       (1, 'end', '2025-02-15')):
+                g = CAD.period_grid(c, T('2023-01-01'), T('2027-01-01'), ysm, named, anchor)
+                texts += [(where, t) for t in set(g.label) | set(g.label_long)]
+    g = CAD.period_grid(None, T('2025-08-01'), T('2026-09-01'),
+                        explicit_edges=['2025-08-01', '2026-02-15', '2026-09-01'])
+    texts += [('explicit edges', t) for t in set(g.label) | set(g.label_long)]
+    for width in ('1 year', '6 months', 'quarterly', '2 years', 'monthly', '5 months'):
+        texts += [('install cohorts', b[0]) for b in CAD.cohort_bins(CAD.parse_frequency(width), '2016-01-01',
+                                                                     last_install=T('2026-05-01'))]
+    short = {}
+    for where, t in texts:
+        for w in PRIV.name_key(t).split():
+            if len(w) <= 3 and re.search('[a-z]', w):
+                short.setdefault(w, set()).add(where)
+    assert {'six', 'ten', 'm', 'y', 'dt', 'nor', 'us', 'way'} <= set(short), sorted(short)    # the reader sees them
+    assert 'mit' not in short, short.get('mit')
+    unsafe = {w: sorted(v)[:3] for w, v in short.items() if w not in PRIV.account_safe_words()}
+    assert not unsafe, unsafe
 
 
 def test_privacy_vocabulary_holds_trusted_words_only():
@@ -2339,6 +3638,55 @@ def test_notebook_scan_reads_svg_and_attachments():
                                                    metadata={'title': name}))) == 1
         assert scan(outputs(nbformat.v4.new_output('display_data', data={'application/json': [1, name]}))) == 1
         assert scan(attached({'chart.png': {'image/png': 'iVBORw0KGgo='}})) == 0
+    finally:
+        engine.real_strings = saved
+
+
+def test_notebook_scan_reads_names_as_displayed():
+    """The executed-notebook scan reads every text as it is displayed too: a name escaped in HTML or Markdown (&amp;,
+    &#x27;, &#39;), split by a tag (<b> inside a word, a chart label wrapped with <br>) or by Markdown emphasis, or
+    coloured with ANSI codes is found. A table's cells stay apart, so two numbers side by side are not read as one."""
+    import html
+    import nbformat
+    from ipa_trends import engine
+    amp, apos = 'Fake Smith & Jones Clinic 901', "Fake St. Mary's Hospital 902"
+    real = PRIV.real_sets({amp, apos, 'Fake Regional Medical Center 001'}, set(), {'49912345'},
+                          {'text': set(), 'digit': set()})
+    d = Path(tempfile.mkdtemp())
+
+    def scan(cell):
+        nb = nbformat.v4.new_notebook()
+        nb.cells = [cell]
+        path = d / f'nb{len(list(d.iterdir()))}.ipynb'
+        nbformat.write(nb, str(path))
+        return engine.scan_notebook(CFG.resolve(), path)
+
+    def shown(*outs):
+        cell = nbformat.v4.new_code_cell('show()')
+        cell.outputs = list(outs)
+        return cell
+
+    def display(data):
+        return shown(nbformat.v4.new_output('display_data', data=data))
+    label = 'Fake Regional<br>Medical Center<br>001'                      # a plotly label wrapped for its axis
+    plot = {'data': [{'type': 'bar', 'x': [label, 'Door'], 'y': [3, 2]}], 'layout': {'title': {'text': 'Top sites'}}}
+    saved = engine.real_strings
+    engine.real_strings = lambda P: real
+    try:
+        for case, cell in (
+                ('&amp;', display({'text/html': f'<td>{html.escape(amp)}</td>', 'text/plain': '<HTML object>'})),
+                ('&#x27;', display({'text/html': f'<p>{html.escape(apos)}</p>'})),
+                ('&#39;', display({'text/html': '<p>' + apos.replace("'", '&#39;') + '</p>'})),
+                ('&amp; in Markdown', display({'text/markdown': f'- {html.escape(amp)}: higher'})),
+                ('&amp; in a Markdown cell', nbformat.v4.new_markdown_cell(f'Site: {html.escape(amp)}')),
+                ('<b> inside a word', display({'text/html': '<p>Fa<b>ke</b> Regional Medical Center 001</p>'})),
+                ('<br> in a plotly label', display({'application/vnd.plotly.v1+json': plot, 'text/plain': 'Figure()'})),
+                ('Markdown emphasis', nbformat.v4.new_markdown_cell('Fa**ke** Regional Medical Center 001')),
+                ('ANSI colour', shown(nbformat.v4.new_output(
+                    'stream', name='stdout', text='\x1b[1mFake\x1b[0m Regional Medical Center 001\n')))):
+            assert scan(cell) == 1, case
+        assert scan(display({'text/html': '<table><tr><td>499</td><td>12345</td></tr></table>'})) == 0
+        assert scan(display({'text/markdown': '**Fleet:** 6.98 &nbsp; **Watch list:** 3 (`latest/report.pdf`)'})) == 0
     finally:
         engine.real_strings = saved
 

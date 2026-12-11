@@ -6,6 +6,7 @@ on this computer, never to the console). A `run` that stops also leaves OUTPUT_D
 stage, exit code) when OUTPUT_DIR is known, except inside a git repository that does not ignore it.
 """
 import argparse
+import html
 import json
 import os
 import re
@@ -22,6 +23,12 @@ HERE = Path(__file__).resolve().parent
 TRENDS = HERE.parent
 NOTEBOOK = TRENDS / 'ticket_trends.ipynb'
 BACK_RUN = 'a back-run: latest/ was not changed'     # when a run reports no latest_note (publish.latest_note)
+# --only-if-new with --engine notebook (_cell_parameters): the magics that set no notebook variable (any other, such as
+# %run or %time, can run code that sets a parameter), the functions that can set a name without naming it, and the
+# handles on a namespace (__main__ is the notebook's own: __main__.N_BOOT = 400 sets a parameter)
+KEPT_MAGICS = ('matplotlib', 'load_ext', 'autoreload', 'config')
+DYNAMIC_CALLS = ('exec', 'eval', 'globals', 'locals', 'vars', 'setattr', '__import__', 'get_ipython', '__setattr__')
+NAMESPACES = ('__main__', 'builtins', '__builtins__', '__dict__', '__globals__', 'f_globals', 'f_locals')
 
 # The filed copy of an executed notebook keeps only what the privacy scan reads (engine.scan_notebook): these output
 # formats and JSON. Images (SVG included: it can draw a name as shapes), PDFs, JavaScript and widget views are left out.
@@ -33,7 +40,25 @@ ATTACHMENTS_LEFT_OUT = '[The attachments of this cell were left out of this copy
 SVG_LEFT_OUT = '[drawing left out of this copy of the notebook]'
 # a data: URI (an image inside Markdown or HTML: <img src="data:...">, ![](data:...), url(data:...)), up to its end
 DATA_URI = re.compile(r'\bdata:\s*(?:[\w.+-]+/[\w.+-]+)?\s*(?:;[^,"\'<>()]*)?,[^\s"\'<>()]*', re.IGNORECASE)
-INLINE_SVG = re.compile(r'<svg\b.*?(?:</svg\s*>|$)', re.IGNORECASE | re.DOTALL)
+# an inline SVG drawing; of one that is not closed, only its start tag: what follows is then not inside an <svg>
+# element, and only shapes inside one are drawn
+INLINE_SVG = re.compile(r'<svg\b(?:(?!<svg\b).)*?</svg\s*>|<svg\b(?:[^<>]*>)?', re.IGNORECASE | re.DOTALL)
+# an HTML tag (a quoted attribute value may hold < > or `), an attribute value and a Markdown link target, where a
+# browser decodes character references: src="&#100;ata:..." is a data: URI too, and srcdoc="&lt;svg ..." a drawing
+HTML_TAG = r'''<[A-Za-z][^<>"']*(?:(?:"[^"]*"|'[^']*')[^<>"']*)*>'''
+ATTRIBUTE_VALUE = re.compile(r'''(=\s*)("[^"]*"|'[^']*'|[^\s"'<>=`]+)''')
+LINK_TARGET = re.compile(r'(\]\(\s*|^ {0,3}\[[^\]\n]+\]:\s*)(<[^<>\n]*>|[^\s()<>]+)', re.MULTILINE)
+# Code in Markdown is shown as written, where nothing is drawn: a fenced code block that no line inside could close,
+# or a code span on one line. It is taken for code only while nothing before it is markup that can change how it
+# is read (HTML, a link, emphasis, a table, math, an escape, braces, an autolink, a backtick left unpaired), as
+# renderers differ there: a GFM autolink or an older parser's emphasis can take a backtick, and MyST or Pandoc turn
+# {raw} and {=html} code into HTML. From the first such markup on, code is read like the rest of the text.
+MD_CODE = re.compile(r'^ {0,3}(?P<fence>(?P<fc>[`~])(?P=fc){2,})[^`{\n]*\n(?:(?! {0,3}[`~]{3})[^\n]*\n)*? {0,3}'
+                     r'(?P=fence)(?P=fc)* *$|(?<![`\\])(?P<ticks>`+)(?!`)[^\n|]+?(?<!`)(?P=ticks)(?![`{])'
+                     r'|(?P<unpaired>`+)', re.MULTILINE)
+MARKUP = re.compile(r'[<\[\]`\\$~|*_{]')
+AUTOLINK = re.compile(r'www\.|://', re.IGNORECASE)       # runs on to the next space (an ASCII one, for cmark-gfm)
+PLACEHOLDER = re.compile(r'<[^<>\n]*>')       # an object's default text: <Figure size 640x480 with 1 Axes>
 
 
 def _overrides(args):
@@ -75,7 +100,7 @@ def _already_published(P):
     if P is None:
         return False
     latest = P.output_dir / 'latest' / 'manifest.json'
-    if not latest.exists():
+    if not os.path.exists(latest):            # Path.exists raises below a folder this account may not search
         return False
     try:
         old = json.loads(latest.read_text(encoding='utf-8'))
@@ -229,8 +254,11 @@ def _cell_parameters(path):
     """{name: value} for the literal values that the notebook's cell tagged 'parameters' gives to parameter names
     (ALL-CAPS names, and parameters written in another case, which config.collect reads too). None when the values
     the notebook will run with cannot be read without running it: no such cell, a cell that is not Python, a
-    parameter given a value that is not a literal (N_BOOT = 2 * 1000), or a parameter set anywhere else (in another
-    cell, in a loop, ...). Other lines (comments, imports, other names) are ignored."""
+    parameter given a value that is not a literal (N_BOOT = 2 * 1000), a parameter set anywhere else (in another
+    cell, in a loop, ...), a magic other than KEPT_MAGICS (%run params.py, %time N_BOOT = 400) or code that can set
+    a name without naming it (exec, eval, globals().update, setattr, __main__.N_BOOT = 400, ...;
+    config.collect(globals()) only reads).
+    Other lines (comments, imports, other names) are ignored."""
     import ast
     import nbformat
     try:
@@ -261,14 +289,31 @@ def _is_parameter(name):
 
 def _sets_parameter(stmt):
     """Whether a statement can set a parameter, at any depth: a value bound to a parameter-like name (assignments,
-    loops, with ... as), or a parameter's own name bound by an import or a definition. Other imported or defined
-    names (HTML, SVG) are modules, classes or functions, which config.collect leaves alone; a star import can bind
-    any name."""
+    loops, with ... as) or attribute (__main__.N_BOOT, sys.modules[__name__].N_BOOT), a parameter's own name bound by
+    an import or a definition, or any use or import of what can set a name without naming it (DYNAMIC_CALLS and
+    NAMESPACES: run = exec counts as well as exec(...)), except globals(), locals() or vars() handed to
+    config.collect, which only reads them. Other imported or defined names (HTML, SVG) are classes or functions,
+    which config.collect leaves alone; a star import can bind any name, and a module imported under an ALL-CAPS name
+    stops the run (E22)."""
     import ast
+
+    def called(call):
+        return getattr(call.func, 'id', None) or getattr(call.func, 'attr', None)
+    reads = {id(a.func) for n in ast.walk(stmt) if isinstance(n, ast.Call) and called(n) == 'collect' for a in n.args
+             if isinstance(a, ast.Call) and called(a) in ('globals', 'locals', 'vars') and not (a.args or a.keywords)}
     for node in ast.walk(stmt):
+        load = isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load)
+        used = node.attr if isinstance(node, ast.Attribute) else node.id if load else None
+        if used in DYNAMIC_CALLS + NAMESPACES and id(node) not in reads:
+            return True
+        if isinstance(node, ast.Attribute) and not isinstance(node.ctx, ast.Load) and _is_parameter(node.attr):
+            return True
+        if isinstance(node, ast.Import) and any(CFG.NAME_RE.match(a.asname or a.name.split('.')[0])
+                                                for a in node.names):
+            return True
         if isinstance(node, ast.alias):
             name = node.asname or node.name.split('.')[0]
-            if name == '*' or name.upper() in CFG.DEFAULTS:
+            if name == '*' or name.upper() in CFG.DEFAULTS or set(node.name.split('.')) & {*DYNAMIC_CALLS, *NAMESPACES}:
                 return True
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             if node.name.upper() in CFG.DEFAULTS:
@@ -283,8 +328,14 @@ def _sets_parameter(stmt):
 
 
 def _without_magics(source):
-    """A code cell's source without IPython's %magic and !shell lines, which are not Python."""
-    return '\n'.join('' if line.lstrip().startswith(('%', '!')) else line for line in source.splitlines())
+    """A code cell's source without IPython's !shell lines and the magics in KEPT_MAGICS, which are not Python and set
+    no variable. Any other magic (%run, %time, %%capture, ...) can run code that sets a parameter: ValueError."""
+    lines = source.splitlines()
+    for line in lines:
+        magic = re.match(r'\s*%{1,2}(\w*)', line)
+        if magic and magic.group(1) not in KEPT_MAGICS:
+            raise ValueError(f'the magic %{magic.group(1)} can set a parameter')
+    return '\n'.join('' if line.lstrip().startswith(('%', '!')) else line for line in lines)
 
 
 def _coded():
@@ -332,8 +383,10 @@ def _prepare_filed_copy(path, published=True):
       manifest.json lists the parameters it used; a failure record keeps none;
     - so is everything the scan cannot read, as an image can show a name that is not in any text (an SVG can draw its
       words as shapes): every cell's attachments; every output format but text/plain, text/markdown, text/html and
-      JSON, each output losing one getting a short note instead (LEFT_OUT); the saved widget state; data: URIs
-      everywhere; inline SVG drawings in Markdown and HTML. The run's charts are in its charts/ folder."""
+      JSON, each output losing one getting a short note (LEFT_OUT); the saved widget state; data: URIs; inline
+      SVG drawings in Markdown and HTML. The run's charts are in its charts/ folder. Text shown as written is kept
+      as it is: console output, error messages and code in Markdown (a code span, a fenced block) that no markup
+      before it can turn into HTML."""
     import nbformat
     try:
         nb = nbformat.read(str(path), as_version=4)
@@ -346,10 +399,9 @@ def _prepare_filed_copy(path, published=True):
         if 'injected-parameters' in tags or 'parameters' in tags:
             what = 'injected by ipa-trends run --engine notebook' if 'injected-parameters' in tags else 'cell'
             cell.source = f'# Parameters {what}: their values are left out of this copy.\n{where}'
-        rendered = cell.get('cell_type') in ('markdown', 'raw')
         if cell.pop('attachments', None):
             cell.source = f"{cell.source.rstrip()}\n\n{ATTACHMENTS_LEFT_OUT}"
-        cell.source = _text_only(cell.source, rendered)
+        cell.source = _text_only(cell.source, {'markdown': 'markdown', 'raw': 'html'}.get(cell.get('cell_type')))
         for o in cell.get('outputs', []):
             _keep_text_formats(o)
     nb.metadata.pop('papermill', None)          # its parameters, default_parameters (the cell's values) and paths
@@ -358,7 +410,10 @@ def _prepare_filed_copy(path, published=True):
 
 
 def _keep_text_formats(output):
-    """Keep only the formats the privacy scan reads in one output (see _prepare_filed_copy), data: URIs removed."""
+    """Keep only the formats the privacy scan reads in one output (see _prepare_filed_copy), data: URIs removed. An
+    output that loses one says so (LEFT_OUT) in its text/plain: in place of an object's default text ('<Figure size
+    640x480 with 1 Axes>'), or after any other text, which is kept ('Eq(x, 2)'). Stream text, error messages and
+    tracebacks are shown as plain text, never as HTML, so they are kept as they are."""
     data, meta = output.get('data'), output.get('metadata')
     if isinstance(data, dict):
         left_out = [m for m in data if not (m in TEXT_FORMATS or (m.startswith('application/') and m.endswith('json')
@@ -368,31 +423,53 @@ def _keep_text_formats(output):
             if isinstance(meta, dict):
                 meta.pop(m, None)
         for m in data:
-            data[m] = _text_only(data[m], m in ('text/html', 'text/markdown'))
+            data[m] = _text_only(data[m], {'text/html': 'html', 'text/markdown': 'markdown'}.get(m))
         if left_out:
-            data['text/plain'] = LEFT_OUT       # in place of a description such as '<Figure size 640x480>'
-    for k in ('text', 'evalue', 'traceback'):
-        if k in output:
-            output[k] = _text_only(output[k])
+            plain = data.get('text/plain')
+            plain = ''.join(plain) if isinstance(plain, list) else plain
+            readable = isinstance(plain, str) and plain.strip() and not PLACEHOLDER.fullmatch(plain.strip())
+            data['text/plain'] = f'{plain.rstrip()}\n{LEFT_OUT}' if readable else LEFT_OUT
     if isinstance(meta, dict):
         output['metadata'] = _text_only(meta)
 
 
-def _text_only(v, rendered=False):
-    """v (text, lines, or a JSON value) without data: URIs and, where it is shown as Markdown or HTML (`rendered`),
-    without inline SVG drawings."""
+def _text_only(v, shown=None):
+    """v (text, lines, or a JSON value) without data: URIs and, where it is shown as Markdown or HTML (`shown`:
+    'markdown' or 'html'), without inline SVG drawings or a data: URI written with character references. Code in
+    Markdown (a code span, a fenced block) is shown as written, so it is kept as it is, unless markup before it can
+    change how it is read (MD_CODE)."""
     if isinstance(v, dict):
         return {k: _text_only(x) for k, x in v.items()}
     if isinstance(v, list):
-        if rendered and all(isinstance(x, str) for x in v):
+        if shown and all(isinstance(x, str) for x in v):
             v = ''.join(v)                       # a drawing can span lines
         else:
             return [_text_only(x) for x in v]
     if not isinstance(v, str):
         return v
-    if rendered:
-        v = INLINE_SVG.sub(SVG_LEFT_OUT, v)
-    return DATA_URI.sub('', v)
+    if not shown:
+        return DATA_URI.sub('', v)
+    kept, at = [], 0
+    for m in MD_CODE.finditer(v) if shown == 'markdown' else ():
+        gap = v[at:m.start()]
+        if m.group('unpaired') or MARKUP.search(gap) or AUTOLINK.search(re.split(r'[ \t\n\r\f\v]', gap)[-1]):
+            break
+        kept += [_drawn(gap), m.group()]
+        at = m.end()
+    return ''.join(kept) + _drawn(v[at:])
+
+
+def _drawn(s):
+    """HTML or Markdown without what draws a picture the privacy scan cannot read: inline SVG and data: URIs, also
+    those written with character references in an attribute value or a link target (src="&#100;ata:...", an
+    iframe's srcdoc="&lt;svg ..."), which a browser decodes."""
+    def decoded(m, empty):
+        value = re.sub(r'[\t\n\r]', '', html.unescape(m.group(2)))
+        drawn = DATA_URI.search(value) or re.search(r'<svg\b', value, re.IGNORECASE)
+        return m.group(1) + empty if drawn else m.group(0)
+    s = INLINE_SVG.sub(SVG_LEFT_OUT, s)
+    s = re.sub(HTML_TAG, lambda t: ATTRIBUTE_VALUE.sub(lambda m: decoded(m, '""'), t.group(0)), s)
+    return DATA_URI.sub('', LINK_TARGET.sub(lambda m: decoded(m, ''), s))
 
 
 def _scan(P, path):

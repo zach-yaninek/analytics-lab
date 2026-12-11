@@ -17,8 +17,9 @@ A cell is tested only when the latest period is final, the baseline has at least
 the baseline has >= 20 tickets from >= 10 accounts, the issue is a real issue (not 'Not categorised' or
 'Unmapped'), and the data-quality gates pass for both L and B: Category labels complete enough, and no taxonomy
 change (unmapped Trouble Code x Category combinations in L, or a Category that appeared or vanished between B and
-L: see taxonomy_blocked; all-ticket cells also need unmapped combinations to stay within MAX_UNMAPPED_SHARE of L's
-unplanned tickets: see unmapped_guard). One Benjamini-Hochberg correction runs over every tested cell in the run.
+L: see taxonomy_blocked; an all-ticket cell also needs its own unmapped tickets to stay within MAX_UNMAPPED_SHARE of
+its unplanned tickets, in L and in its pooled baseline: see unmapped_guard). One Benjamini-Hochberg correction runs
+over every tested cell in the run.
 
   higher / lower          q < Q_CUT and |ratio - 1| >= MIN_CHANGE; an increase must also survive putting back the
                           tickets on machines missing from the equipment list (survivorship check), else it is a
@@ -36,7 +37,7 @@ from . import stats
 from .cadence import NUMBER_WORDS, baseline_positions
 from .definitions import fleet_exposure_copy as FX
 from .definitions import followups_copy as FU
-from .exposure import category_mask, ticket_periods
+from .exposure import UNKNOWN_CODE_COL, UNMAPPED_COL, category_mask, ticket_periods
 from .inputs import NO_ACCOUNT, UNKNOWN, UNMAPPED
 from .rates import DIM_COLUMN, DIM_LABEL
 
@@ -125,23 +126,36 @@ def taxonomy_blocked(t, grid, latest_pos, code_groups, max_share, base_pos=(), c
     An appeared or vanished Category suspends the Category-level tests of its Trouble Code's group(s) only: a
     split Category stays in its group, so the group totals and the groups' own tests are unaffected.
     Returns (groups blocked at every level, groups whose Category-level tests are blocked by unmapped
-    combinations, groups whose Category-level tests are blocked by an appeared or vanished Category, facts)."""
+    combinations, groups whose Category-level tests are blocked by an appeared or vanished Category, facts).
+    facts: 'appeared' ('Trouble Code / Category') and 'vanished' ('group / Category') for display, the same as pairs
+    ('appeared_pairs', 'vanished_pairs'), and 'unmapped_pairs', the [group, Category] of the unmapped tickets under the
+    Trouble Codes that block a group's Category level, in the latest period and the baseline. The install-cohort
+    comparisons hold back those Categories (cohorts.taxonomy_reasons) and read the pairs, never the display text,
+    since a Trouble Code or Category may hold ' / '."""
     pos = ticket_periods(t, grid)
     tc_all = t.trouble_code.fillna(FU.BLANK)
     all_levels, category_only, moved = set(), set(), set()
-    facts = {'appeared': [], 'vanished': []}
+    facts = {'appeared': [], 'vanished': [], 'appeared_pairs': [], 'vanished_pairs': [], 'unmapped_pairs': []}
     tl = t[pos == latest_pos]
     if tl.empty:
         return all_levels, category_only, moved, facts
     share = tl.groupby(tl.trouble_code.fillna(FU.BLANK)).unmapped.mean()
+    cat_codes = set()
     for tc, s in share.items():
         if s <= max_share:
             continue
         if tc in FU.BY_TROUBLE_CODE:
             category_only.add(FU.BY_TROUBLE_CODE[tc])
+            cat_codes.add(tc)
         else:
             all_levels |= set(code_groups.get(tc, [])) | {'Other', FU.NO_CAT, UNMAPPED}
     base_pos = [int(p) for p in base_pos]
+    if cat_codes:
+        # the unmapped Categories themselves: their install-cohort rows are held back (a new name that takes over
+        # step by step never 'appears', and its cohorts lived at different times under different names)
+        near = (np.isin(pos, [latest_pos] + base_pos) & t.unmapped.to_numpy(bool) & tc_all.isin(cat_codes).to_numpy()
+                & category_mask(t).to_numpy())
+        facts['unmapped_pairs'] = [[g, k] for g, k in sorted(set(zip(t.cgroup[near], t.ctype[near])))]
     if base_pos:
         cols = [latest_pos] + base_pos
         win = np.isin(pos, cols)
@@ -157,6 +171,7 @@ def taxonomy_blocked(t, grid, latest_pos, code_groups, max_share, base_pos=(), c
             s_l = n[latest_pos] / tot[latest_pos]
             if any(tot[p] * s_l >= min_expected and n[p] < tot[p] * max_share / 5 for p in base_pos):
                 facts['appeared'].append(f'{tc} / {cat}')
+                facts['appeared_pairs'].append([tc, cat])
                 landed = named[(named.tc == tc) & (named.cat == cat) & (named.p == latest_pos)].cgroup
                 moved |= set(code_groups.get(tc, [])) | set(landed.dropna())
     if cells is not None and len(cells) and base_pos:
@@ -165,25 +180,90 @@ def taxonomy_blocked(t, grid, latest_pos, code_groups, max_share, base_pos=(), c
         inb = np.isin(pos, base_pos) & category_mask(t).to_numpy()
         for g, k in zip(gone.issue_group, gone.issue):
             facts['vanished'].append(f'{g} / {k}')
+            facts['vanished_pairs'].append([g, k])
             fed = set(tc_all[inb & (t.cgroup == g).to_numpy() & (t.ctype == k).to_numpy()])
             moved |= {g}.union(*(code_groups.get(x, []) for x in fed))
     moved &= set(FU.COMPONENT)                   # only groups with Categories under them have Category-level tests
     return all_levels, category_only - all_levels, moved - all_levels - category_only, facts
 
 
-def unmapped_guard(unplanned, grid, pos, max_share, noun='period'):
-    """The share of period `pos`'s unplanned tickets (every serial, as data_quality.csv counts them) whose Trouble
-    Code x Category is missing from the reference. Above max_share the taxonomy may have changed in a way the run
-    cannot place: a renamed planned-work code, say, would count planned work as unplanned tickets, so no all-ticket
-    test is safe. Returns (unmapped tickets, unplanned tickets, the reason the all-ticket tests are held back or
-    '')."""
-    u = unplanned[ticket_periods(unplanned, grid) == pos]
-    n_um, n_up = int(u.unmapped.sum()), len(u)
-    share = n_um / n_up if n_up else 0.0
-    pct = f'{100 * share:.1f}%' if share < 0.1 else f'{100 * share:.0f}%'
-    why = (f"possible taxonomy change: {pct} of the latest {noun}'s unplanned tickets have a Trouble Code x Category "
-           'missing from the reference')
-    return n_um, n_up, why if share > max_share else ''
+def unmapped_counts(mp, col, levels, positions):
+    """Unmapped tickets, and those of them under a Trouble Code the reference does not know, per level of `col` over
+    the periods at `positions`: summed from the machine x period counts (exposure.UNMAPPED_COL, UNKNOWN_CODE_COL) as
+    the cells sum their tickets, so they cover the analysed population only (after MODEL_FILTER). Returns two arrays
+    over `levels`."""
+    cols = [UNMAPPED_COL, UNKNOWN_CODE_COL]
+    sub = mp[mp.period_pos.isin(list(positions))]
+    if not len(levels) or sub.empty or not set(cols) <= set(mp.columns):
+        return np.zeros(len(levels)), np.zeros(len(levels))
+    g = sub.groupby(sub[col].astype(object))[cols].sum().reindex(levels, fill_value=0)
+    return g[UNMAPPED_COL].to_numpy(float), g[UNKNOWN_CODE_COL].to_numpy(float)
+
+
+def period_span(grid, positions):
+    """'2025 Q3 to 2026 Q2' (or one period's label) for the periods at `positions`."""
+    if not len(positions):
+        return ''
+    first, last = grid.label[positions[0]], grid.label[positions[-1]]
+    return first if len(positions) == 1 else f'{first} to {last}'
+
+
+def unmapped_over(spans, max_share):
+    """The spans (where, unmapped tickets, those of them under a Trouble Code the reference does not know, unplanned
+    tickets) in which unmapped tickets exceed max_share of the unplanned tickets, counts as integers."""
+    return [(w, int(u), int(k), int(o)) for w, u, k, o in spans
+            if _finite(u) and _finite(k) and _finite(o) and o > 0 and u / o > max_share]
+
+
+def unmapped_reason(spans, max_share, whose='the'):
+    """Why an all-ticket cell or cohort row is held back by its own unmapped tickets ('' where it is not). spans:
+    (where, unmapped tickets, those of them under a Trouble Code the reference does not know, unplanned tickets), for
+    example ('in 2026 Q3', ...) and ('in the baseline (2025 Q3 to 2026 Q2)', ...); the cell is held back when its
+    unmapped tickets exceed max_share of its unplanned tickets in any of them. Every unmapped ticket counts: it may
+    be planned, cancelled or duplicate work under a renamed Trouble Code, or recoded under a known Trouble Code with
+    a new Category, and the run cannot tell until the new names are classified. The reason names the span and the
+    counts ("of the fleet's ..." with whose="the fleet's"), and says whether the tickets have new Categories under
+    Trouble Codes the reference knows or (some of them) a Trouble Code it does not know."""
+    over = unmapped_over(spans, max_share)
+    if not over:
+        return ''
+    counts = ' and '.join(f'{w}, {u:,} of {whose} {o:,} unplanned tickets ({_pct_over(u / o, max_share)})'
+                          for w, u, _, o in over)
+    unknown, total = sum(x[2] for x in over), sum(x[1] for x in over)
+    one = len(over) == 1 and total == 1                    # '1 of the 19 unplanned tickets (5.3%) has ...'
+    verb = 'has' if one else 'have'
+    what = (f'{verb} a new Category under a Trouble Code the reference knows' if not unknown else
+            f'{verb} a Trouble Code x Category missing from the reference, '
+            + ('' if one else 'all ' if unknown == total else f'{unknown:,} of them ')
+            + 'under a Trouble Code it does not know')
+    return f'possible taxonomy change: {counts} {what}'
+
+
+def unmapped_codes(t, serials, grid, positions):
+    """The Trouble Codes of the unmapped tickets on the analysed machines (`serials`) in the periods at `positions`,
+    most tickets first: (codes the reference knows, codes it does not know)."""
+    if not len(t) or 'unmapped' not in t:
+        return [], []
+    keep = t.unmapped.to_numpy(bool) & t.serial.isin(serials).to_numpy() & np.isin(ticket_periods(t, grid),
+                                                                                    list(positions))
+    tt = t[keep]
+    tc = tt.trouble_code.fillna(FU.BLANK).astype(str)
+    n = sorted(tc.value_counts().items(), key=lambda kv: (-kv[1], kv[0]))
+    unknown = set(tc[tt.unknown_code.to_numpy(bool)]) if 'unknown_code' in tt else set()
+    return [k for k, _ in n if k not in unknown], [k for k, _ in n if k in unknown]
+
+
+def _pct(share):
+    return f'{100 * share:.1f}%' if share < 0.1 else f'{100 * share:.0f}%'
+
+
+def _pct_over(share, limit, text=None):
+    """A share above `limit` written as `text` (_pct by default), or with as many more decimals (up to three) as it
+    takes not to read as the limit or below it: '5.04%', not '5.0%', against a 5% limit."""
+    for text in [text or _pct(share)] + [f'{100 * share:.{d}f}%' for d in (1, 2, 3)]:
+        if float(text[:-1]) > 100 * limit:
+            return text
+    return f'just over {100 * limit:g}%'
 
 
 def comparison(ctx, latest_pos, tau2=None):
@@ -202,6 +282,8 @@ def comparison(ctx, latest_pos, tau2=None):
         levels = _levels(mp, col, [latest_pos] + base_all)
         if not levels:
             continue
+        UL, KL = unmapped_counts(mp, col, levels, [latest_pos])         # the all-ticket cells' own unmapped tickets
+        UB, KB = unmapped_counts(mp, col, levels, base_all)
         TL, ML = stats.cluster_arrays(mp, col, keys, [latest_pos], ctx.clusters, levels)
         TLb, MLb = stats.boot_sums(ctx.W, TL, ML)
         per_set = {}
@@ -233,7 +315,10 @@ def comparison(ctx, latest_pos, tau2=None):
                               'expected_latest': E_L[li], 'day_factor_latest': f[latest_pos],
                               'day_factor_baseline': fbar[li], 'v_boot': v_boot[li],
                               'undefined_draws_share': undefined[li], 'accounts_with_tickets_baseline': int(acc_b[li]),
-                              'baseline_periods_used': len(pos), 'baseline_set': name})
+                              'baseline_periods_used': len(pos), 'baseline_set': name,
+                              **({'unmapped_latest': UL[li], 'unknown_code_latest': KL[li],
+                                  'unmapped_baseline': UB[li], 'unknown_code_baseline': KB[li]} if key == 'all'
+                                 else {})})
     c = pd.DataFrame(cells)
     c = c.merge(ctx.catalog[['issue_key', 'issue_level', 'issue_group', 'issue', 'order']], on='issue_key',
                 how='left')
@@ -269,12 +354,12 @@ def comparison(ctx, latest_pos, tau2=None):
     # eligibility
     blocked, blocked_cat, blocked_moved, tax = taxonomy_blocked(ctx.t, grid, latest_pos, ctx.code_groups,
                                                                 P.MAX_UNMAPPED_SHARE, base_lab, c, P.MIN_EXPECTED)
-    n_um, n_up, held_all = unmapped_guard(getattr(ctx, 'unplanned_window', ctx.t), grid, latest_pos,
-                                          P.MAX_UNMAPPED_SHARE, ctx.cadence.noun)
+    held_own, guard = unmapped_guard(ctx, c, latest_pos, base_all)
     reason = pd.Series('', index=c.index, dtype=object)
 
     def block(mask, why):
-        reason[(reason == '') & mask] = why
+        m = (reason == '') & mask
+        reason[m] = why[m] if isinstance(why, pd.Series) else why
     issue_level_cell = c.issue_level != 'all'
     block(pd.Series(not enough_all, index=c.index),
           f'not enough history: {len(base_all)} of {intended} baseline periods are final')
@@ -287,11 +372,11 @@ def comparison(ctx, latest_pos, tau2=None):
           'possible taxonomy change (new Categories in this group)')
     block(c.issue_group.isin(blocked_moved) & (c.issue_level == 'category'),
           'possible taxonomy change (a Category in this group appeared or disappeared)')
-    block((c.issue_level == 'all') & bool(held_all), held_all)
     block(c.expected_latest.fillna(0) < P.MIN_EXPECTED, f'fewer than {P.MIN_EXPECTED:g} tickets expected')
     block(c.tickets_baseline < P.MIN_BASELINE_TICKETS, f'fewer than {P.MIN_BASELINE_TICKETS:g} baseline tickets')
     block(c.accounts_with_tickets_baseline < P.MIN_ACCOUNTS,
           f'baseline tickets come from fewer than {P.MIN_ACCOUNTS} accounts')
+    block(held_own != '', held_own)
     block(c.undefined_draws_share > MAX_UNDEFINED, 'unstable bootstrap (stratum missing from some resamples)')
     block(~np.isfinite(c.sd_log) | ~np.isfinite(c.change_ratio), 'not estimable')
     c['eligible'] = reason == ''
@@ -350,8 +435,43 @@ def comparison(ctx, latest_pos, tau2=None):
             'taxonomy_blocked_category_groups': sorted(blocked_cat | blocked_moved),
             'taxonomy_moved_groups': sorted(set(blocked_moved) - set(blocked)),
             'taxonomy_appeared': tax['appeared'], 'taxonomy_vanished': tax['vanished'],
-            'unmapped_tickets_latest': n_um, 'unplanned_tickets_latest': n_up, 'all_tickets_held_back': held_all}
+            'taxonomy_appeared_pairs': tax['appeared_pairs'], 'taxonomy_vanished_pairs': tax['vanished_pairs'],
+            'taxonomy_unmapped_pairs': tax['unmapped_pairs'],
+            **guard}
     return c, info
+
+
+def unmapped_guard(ctx, c, latest_pos, base_all):
+    """The unmapped-share guard of the all-ticket cells (unmapped_reason): each cell's own unmapped tickets in L
+    and in its pooled baseline, from its rows' unmapped_latest / _baseline (summed from the machine x period counts
+    like the cell's tickets, so after MODEL_FILTER). Returns (the reason each row is held back, '' elsewhere; facts
+    for W04 from the fleet's cell, the analysed population: its counts, the spans that exceeded MAX_UNMAPPED_SHARE,
+    the Trouble Codes of those unmapped tickets, and all_tickets_held_back, the fleet's reason, which also holds back
+    every cohort's all-ticket row)."""
+    P, grid = ctx.params, ctx.grid
+    where = (f'in {grid.label[latest_pos]}', f'in the baseline ({period_span(grid, base_all)})')
+    fleet = (c.stratum_dim == 'fleet') & (c.issue_key == 'all')
+    held = pd.Series('', index=c.index, dtype=object)
+    for i, r in c[c.issue_key == 'all'].iterrows():
+        held[i] = unmapped_reason(((where[0], r.unmapped_latest, r.unknown_code_latest, r.tickets_latest),
+                                   (where[1], r.unmapped_baseline, r.unknown_code_baseline, r.tickets_baseline)),
+                                  P.MAX_UNMAPPED_SHARE, "the fleet's" if fleet[i] else 'the')
+    fl = c[fleet].iloc[0] if fleet.any() else pd.Series(dtype=object)
+
+    def n(col):
+        return int(fl[col]) if col in fl and _finite(fl[col]) else 0
+    facts = {'unmapped_baseline_label': period_span(grid, base_all)}
+    for span in ('latest', 'baseline'):
+        facts.update({f'unmapped_tickets_{span}': n(f'unmapped_{span}'),
+                      f'unknown_code_tickets_{span}': n(f'unknown_code_{span}'),
+                      f'unplanned_tickets_{span}': n(f'tickets_{span}')})
+    over = [span for span in ('latest', 'baseline') if unmapped_over(
+        [('', facts[f'unmapped_tickets_{span}'], 0, facts[f'unplanned_tickets_{span}'])], P.MAX_UNMAPPED_SHARE)]
+    positions = ([latest_pos] if 'latest' in over else []) + (list(base_all) if 'baseline' in over else [])
+    known, unknown = unmapped_codes(ctx.t, set(ctx.mp.serial), grid, positions) if over else ([], [])
+    facts.update(unmapped_exceeded=over, unmapped_codes_known=known, unmapped_codes_unknown=unknown,
+                 all_tickets_held_back=str(held[fleet].iloc[0]) if fleet.any() else '')
+    return held, facts
 
 
 def per_pos(base_all, base_lab, name):

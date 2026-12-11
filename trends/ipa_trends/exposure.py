@@ -9,7 +9,8 @@ two halves to the edges of any reporting grid:
   end          D1 for machines on the newest list; for a machine that dropped off a later list, the midpoint between
                its last listing and its first absence, or the day after its last ticket if that is later.
   months       whole days / 30.4375 within each period: months_between(max(start, a_p), min(end, b_p)). Period
-               edges fall at midnight, so a machine's months summed over the periods equal its whole-window months.
+               edges fall at midnight, so a machine's months summed over the periods equal its whole-window months
+               (those inside the periods, when PERIOD_EDGES leave part of the window out: W25).
   age band     at the midpoint of the machine's exposure inside the period (fleet_exposure's age_band_h1/_h2 rule).
 
 Real account names and serials stay in memory; machines carry their cluster label ('Customer NNN', as
@@ -24,6 +25,9 @@ from .errors import CheckError
 from .inputs import UNMAPPED
 
 FLEET = 'Fleet'
+# per machine x period, beside the issue columns (not issues of the catalog): unmapped tickets (Trouble Code x
+# Category missing from the reference) and those of them under a Trouble Code the reference does not know
+UNMAPPED_COL, UNKNOWN_CODE_COL = 'unmapped_tickets', 'unknown_code_tickets'
 
 
 def population(ledger, tickets, d0, d1, params, warn):
@@ -115,7 +119,8 @@ def ticket_periods(t, grid):
 
 def machine_periods(pop, t, grid, catalog, dims):
     """One row per machine x period with exposure or tickets: months, age band, the stratum columns in `dims`,
-    the cluster label, and one ticket-count column per issue key."""
+    the cluster label, one ticket-count column per issue key, and the unmapped tickets among them (UNMAPPED_COL,
+    UNKNOWN_CODE_COL), which the unmapped-share guard sums as each cell sums its tickets."""
     n, p = len(pop), len(grid)
     s = pop.start.to_numpy(dtype='datetime64[ns]')
     e = pop.end.to_numpy(dtype='datetime64[ns]')
@@ -142,6 +147,13 @@ def machine_periods(pop, t, grid, catalog, dims):
     counts = counts.reindex(columns=catalog.issue_key, fill_value=0).astype('int32')
     mp = mp.join(counts, on=['mi', 'period_pos'])
     mp[list(catalog.issue_key)] = mp[list(catalog.issue_key)].fillna(0).astype('int32')
+    flag = {c: t[k].fillna(False).to_numpy(bool) if k in t else np.zeros(len(t), bool)
+            for c, k in ((UNMAPPED_COL, 'unmapped'), (UNKNOWN_CODE_COL, 'unknown_code'))}
+    flag[UNKNOWN_CODE_COL] = flag[UNKNOWN_CODE_COL] & flag[UNMAPPED_COL]
+    um = pd.DataFrame({'mi': mi, 'period_pos': tpos, **flag})
+    um = um[um.period_pos >= 0].groupby(['mi', 'period_pos'])[[UNMAPPED_COL, UNKNOWN_CODE_COL]].sum()
+    mp = mp.join(um, on=['mi', 'period_pos'])
+    mp[[UNMAPPED_COL, UNKNOWN_CODE_COL]] = mp[[UNMAPPED_COL, UNKNOWN_CODE_COL]].fillna(0).astype('int32')
     mp = mp[(mp.months > 0) | (mp['all'] > 0)].reset_index(drop=True)
     attrs = pop[['serial', 'customer', 'model', 'family', 'service_status', 'country', 'install_cohort']]
     mp = mp.join(attrs, on='mi')
@@ -153,14 +165,22 @@ def machine_periods(pop, t, grid, catalog, dims):
     return mp, outside
 
 
-def invariants(pop, t, mp, grid, catalog, outside):
-    """Runtime checks that the numbers add up; any failure stops the run before anything is published."""
+def invariants(pop, t, mp, grid, catalog, outside, explicit=False):
+    """Runtime checks that the numbers add up; any failure stops the run before anything is published. The periods
+    follow one another, so a machine's months summed over them equal its whole-window months: a cadence's grid covers
+    the whole window, and one that missed a day of it stops the run. With PERIOD_EDGES (explicit), whose edges may
+    start after the data begin or end before they end, they equal its months between the first edge and the last
+    instead (W25 counts the tickets left out, which the ticket check adds back)."""
     checks = []
     per_machine = mp.groupby('mi').months.sum().reindex(range(len(pop)), fill_value=0.0)
-    whole = pop.months.to_numpy()
+    if explicit:
+        lo, hi = grid.period_start.min(), grid.period_end.max()
+        expected = FX.months_between(pop.start.clip(lower=lo), pop.end.clip(upper=hi)).fillna(0.0).to_numpy()
+        what = 'months summed over periods = whole-window months inside the periods (every machine)'
+    else:
+        expected, what = pop.months.to_numpy(), 'months summed over periods = whole-window months (every machine)'
     # whole days add up exactly; months differ only by float rounding
-    checks.append(('months summed over periods = whole-window months (every machine)', 0.0,
-                   float(np.abs(per_machine.to_numpy() - whole).max()) if len(pop) else 0.0, 1e-9))
+    checks.append((what, 0.0, float(np.abs(per_machine.to_numpy() - expected).max()) if len(pop) else 0.0, 1e-9))
     checks.append(('each population ticket falls in exactly one period', len(t), int(mp['all'].sum()) + outside,
                    0))
     gcols = [k for k in catalog.issue_key if k.startswith('group|')]

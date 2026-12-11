@@ -9,26 +9,37 @@
   2. parity with verification/ (MIT repository only)
   3. cadences: quarterly (calendar, data-start anchor, fiscal), monthly, 2, 4, 5, 6 and 12 months, explicit edges:
      every run passes its runtime checks; tickets and machine-months add up to the same totals at every cadence;
-     HISTORY_MONTHS changes no number
+     HISTORY_MONTHS changes no number; explicit edges that start after the data begin and end before the export's
+     last ticket publish with W25 and no W03, each of their periods holding the numbers of the same calendar quarter
   4. planted effects: the Deposit Door rise and the alEx Computer Board fall in 2026 Q3 are flagged; the Touchscreen
      2022-23 install cohort stands out; a null fixture's false alarms are counted
   4b. install cohorts: Touchscreen x3 on 2025 installs stands out in the 2026 Q1 back-run and the default run while
      the 2026 cohort is still filling up; a pure age effect (Touchscreen x3 at age 3-5 years) makes no cohort stand out;
      in a 2024 Q4 back-run each row names its own window and the short history skips the interior same-age check
   5. publishing: files, manifest, privacy scan, byte-identical reruns, a planted leak stops publication and is
-     recorded in failed/; an export with a month missing (not ready to distribute) goes to runs/ only and leaves
-     latest/ alone; a file locked in latest/ stops the swap (E30) and leaves latest/ whole
+     recorded in failed/; an export with a month missing, and a run with no final period (report included), are not
+     ready to distribute: they go to runs/ only and leave latest/ alone; a file locked in latest/ stops the swap (E30)
+     and leaves latest/ whole
+  5a. short words the package writes: runs at 2 months, monthly with BASELINE_MONTHS 6 (STRATIFY_BY without
+     install_cohort, charts on) and 10, the report without charts, and on an export that fires W09, W13, W27 and W28
+     (also 4, 6 and 12 months without --quick) publish too; no run of sections 5 and 5a writes a short word of the
+     package's that a one-word account name may not equal, read as the scan reads it (tables, manifest, report, email,
+     chart labels)
   5b. privacy scan: only trusted words exempt a one-word real string (a city typed into Model stops publication;
-     single-word city names that equal package words do not; PRIVACY_ALLOW lets a genuine collision through); every
-     account name counts (a three-letter one in the title, a numeric one in a model label stop publication), and
-     the executed-notebook scan exempts exactly what the publish scan exempts
+     single-word city names that equal package words do not; PRIVACY_ALLOW lets a genuine collision through); account
+     names count from one character (a three-letter one in the title, Abc in the title, BH or a five-digit one in a
+     model label, and a name ending in a year in the title stop publication), except an exempt short word, a number of
+     one to three digits or a name made only of generated formats (accounts named IPA, 0 and 2019 publish, counted in
+     the manifest), and the executed-notebook scan exempts exactly what the publish scan exempts
   6. export drift: title rows, another sheet name, a renamed header, a split Category (its cohort rows held back
      too, also when split a year earlier), a renamed Trouble Code (a respelt planned-work code counts as planned
      work; an unknown rename blocks distribution until TROUBLE_CODE_ALIASES maps it), a duplicate case, dates as
      text, mixed date formats, a Central-time export, a closed-only export, a report filtered to the quarter end (also
      missing its last month under DATA_END), a one-month spike, removed machines, blank install dates and blank list
      fields
-  7. the notebook headless (papermill or nbclient) at 3, 1 and 5 months, leaving no temporary folder; --only-if-new
+  7. the notebook headless (papermill or nbclient) at 3, 1 and 5 months (the last with the report), leaving no
+     temporary folder; neither the executed notebook nor the tables, manifest and report the kernel published (read
+     from the run folder) hold a short word of the package's that an account name may not equal; --only-if-new
      reads the notebook's parameters cell (an unchanged notebook is skipped, a cell edited to monthly runs again);
      the notebook it files keeps no attachment, SVG or data: URI (an account name shown only in them is in no form
      in it); BASE_DIR in a parameter file; a back-run (its notebook in its own run folder, latest/ untouched); E01
@@ -36,8 +47,10 @@
      line and the notebook write identical tables
 """
 import argparse
+import contextlib
 import hashlib
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -91,6 +104,91 @@ def code_of(fn):
 
 
 # ------------------------------------------------------------------------------------------------ sections
+@contextlib.contextmanager
+def scanned_words():
+    """The words the privacy scan reads in the runs published inside the block (tables, manifest, report, email,
+    chart labels, the executed notebook), as it matches account names (folded and normalised: privacy.name_key), each
+    with the first field and text it was read in. A field in which the scan found a real string (a planted leak) is
+    not read. A run in another process (the notebook's kernel) is read from the files it published: read_published."""
+    import ipa_trends.privacy as PRIV
+    words, scan_frame, scan_texts = {}, PRIV.scan_frame, PRIV.scan_texts
+
+    def frame(df, real, name):
+        hits = scan_frame(df, real, name)
+        read_frame(words, df, name, skip=hits)
+        return hits
+
+    def texts(ts, real, name):
+        ts = list(ts)
+        hits = scan_texts(ts, real, name)
+        if not hits:
+            read_texts(words, ts, name)
+        return hits
+    PRIV.scan_frame, PRIV.scan_texts = frame, texts
+    try:
+        yield words
+    finally:
+        PRIV.scan_frame, PRIV.scan_texts = scan_frame, scan_texts
+
+
+def read_texts(words, texts, where):
+    """Adds the words of `texts` to `words` (scanned_words), as the scan matches account names."""
+    import ipa_trends.privacy as PRIV
+    for t in texts:
+        if isinstance(t, str):
+            for w in PRIV.name_key(t).split():
+                words.setdefault(w, f'{where}: {" ".join(t.split())[:160]}')
+
+
+def read_frame(words, df, name, skip=()):
+    """Adds the words of a table's text columns, the columns the scan reads, to `words`."""
+    for c in ([] if df is None else df.columns):
+        if f'{name}.{c}' not in skip and not (pd.api.types.is_numeric_dtype(df[c])
+                                              or pd.api.types.is_bool_dtype(df[c])):
+            read_texts(words, df[c].dropna().astype(str).unique(), f'{name}.{c}')
+
+
+def read_published(words, run_dir):
+    """Adds to `words` (scanned_words) what the publish scan read in a run published by another process (the
+    notebook's kernel), from the files in its run folder: the tables' text columns, the manifest's strings (less what
+    is added after the scan: the scan's counts, the file list, the elapsed time) and the visible text of the report and
+    the email (report._visible_text, as the report writes it for the scan). The PDF and the chart images are not
+    read; their texts are the report's sentences and the charts' labels, which the runs of sections 5 and 5a read."""
+    from ipa_trends import report as REP
+    from ipa_trends.definitions import fleet_exposure_copy as FX
+    run_dir = Path(run_dir)
+    for f in sorted(run_dir.glob('*.csv')):
+        read_frame(words, pd.read_csv(f, keep_default_na=False, na_values=[''], low_memory=False), f.stem)
+    man = json.loads((run_dir / 'manifest.json').read_text(encoding='utf-8'))
+    read_texts(words, FX.json_strings({k: v for k, v in man.items() if k not in ('privacy', 'outputs', 'elapsed_s')}),
+               'manifest')
+    texts = []
+    for name in ('report_html', 'email_html'):
+        if (run_dir / REP.FILES[name]).exists():
+            texts += REP._visible_text((run_dir / REP.FILES[name]).read_text(encoding='utf-8'))
+    if (run_dir / REP.FILES['email_txt']).exists():
+        texts += (run_dir / REP.FILES['email_txt']).read_text(encoding='utf-8').splitlines()
+    read_texts(words, texts, 'report and charts')
+
+
+def unlisted_short_words(words):
+    """The short words (one to three characters, a letter among them) of the package's own literals or the v0
+    reference among `words` that a one-word account name may not equal (privacy.account_safe_words): an account named
+    like one would stop every run. Words of the data (synthetic labels) and of this machine's paths (the notebook
+    shows the run folder's path: C:\\Users\\... on Windows) are not the package's."""
+    import ipa_trends.privacy as PRIV
+    own = set(PRIV.package_words()) | PRIV.request_type_words(PRIV.REQUEST_TYPES)
+    paths = {w for p in (TMP, TRENDS, tempfile.gettempdir(), sys.executable, Path.home())
+             for w in PRIV.name_key(str(p)).split()}
+    return sorted(w for w in set(words) - paths if len(w) <= 3 and re.search('[a-z]', w) and w in own
+                  and w not in PRIV.account_safe_words())
+
+
+def where_read(words, found):
+    """Where each of the words `found` was read, for a failed check: {word: 'field: text'}."""
+    return str({w: words[w] for w in found}) if isinstance(words, dict) else str(found)
+
+
 def unit():
     print('1. Unit tests')
     import test_units
@@ -145,7 +243,42 @@ def cadences(fx, quick):
         r2 = run(params(fx, HISTORY_MONTHS=60))
         a, b = runs['3M calendar'].tables['rates'], r2.tables['rates']
         ok('HISTORY_MONTHS changes no number', a.drop(columns=[]).equals(b))
+        inner_edges(fx, runs['3M calendar'])
     return runs
+
+
+def inner_edges(fx, quarters):
+    """PERIOD_EDGES that start after the data begin and end before the export's last ticket: the tickets and
+    machine-months outside them are left out with W25, and each period holds the numbers of the same calendar quarter
+    in `quarters` (the 3M calendar run). Such edges used to stop every run with C01: the months summed over the
+    periods were compared with the whole window's."""
+    edges = ['2024-07-01', '2024-10-01', '2025-01-01', '2025-04-01', '2025-07-01', '2025-10-01', '2026-01-01',
+             '2026-04-01', '2026-07-01']
+    r, code = code_of(lambda: run(params(fx, PERIOD_EDGES=edges, OUTPUT_DIR=str(TMP / 'out' / 'inner_edges')),
+                                  publish=True))
+    if not ok('PERIOD_EDGES inside the data window: the run passes its runtime checks and is published', r is not None,
+              code):
+        return
+    w25 = [w for w in r.warnings if w['code'] == 'W25']
+    g = r.tables['periods']
+    ok('PERIOD_EDGES inside the data window: W25 says the machine-months outside the periods are left out, and W03 '
+       'is not raised', len(w25) == 1 and 'machine-months outside the periods' in w25[0]['message']
+       and 'PERIOD_EDGES' in (w25[0]['fix'] or '') and 'W03' not in {w['code'] for w in r.warnings}, str(r.warnings))
+    ok('PERIOD_EDGES inside the data window: no period is partial or in progress, and the last one is the latest',
+       set(g.status) <= {'final', 'provisional'} and len(g) == len(edges) - 1
+       and r.summary.get('latest_label') == g.label.iloc[-1], f'{list(g.status)}; {r.summary.get("latest_label")}')
+
+    def fleet(res):
+        f = res.tables['rates']
+        return f[(f.stratum_dim == 'fleet') & (f.issue_key == 'all')].set_index('period_key')
+    mine, theirs = fleet(r), fleet(quarters)
+    same = theirs.reindex(mine.index)
+    outside = int(w25[0]['message'].split()[0]) if w25 else -1
+    ok('PERIOD_EDGES inside the data window: each period holds the tickets and machine-months of the same calendar '
+       'quarter, and W25 counts the tickets left out', len(mine) == len(edges) - 1
+       and (mine.tickets == same.tickets).all() and (mine.machine_months - same.machine_months).abs().max() < 1e-6
+       and int(theirs.tickets.sum()) - int(mine.tickets.sum()) == outside,
+       f'{list(mine.tickets)} vs {list(same.tickets)}; W25 {outside}')
 
 
 def planted(fx, truth, runs, null_fx):
@@ -325,7 +458,9 @@ def publishing(fx, truth):
     from ipa_trends.errors import PrivacyError
     out = TMP / 'pub'
     p = params(fx, OUTPUT_DIR=str(out), MAKE_CHARTS='auto', MAKE_REPORT=True)
-    r = run(p, publish=True)
+    r = run(p, publish=True)                     # the short words of every run of this section: short_words()
+    if not QUICK['on']:
+        run({**p, 'RERUN_FREQUENCY': 'monthly', 'OUTPUT_DIR': str(TMP / 'pub_monthly')}, publish=True)
     latest = out / 'latest'
     need = ['periods.csv', 'rates.csv', 'rates_final.csv', 'changes.csv', 'cohort_contrasts.csv', 'data_quality.csv',
             'strata.csv', 'unmapped.csv', 'schema.json', 'manifest.json']
@@ -390,6 +525,17 @@ def publishing(fx, truth):
        in (b.paths['run_dir'] / 'email_summary.txt').read_text())
     ok('... and --only-if-new will run it again (it compares with latest/, which the run left alone)',
        not cli._already_published(CFG.resolve(mp)) and cli._already_published(CFG.resolve(p)))
+    # a run with no final period yet (DATA_START inside the last, unfinished quarter) and the report on, as by
+    # default: it stopped with E99 (a helper in the report's HTML writer hid another); it goes to runs/<run_id>/ only
+    n, code = code_of(lambda: run({**p, 'DATA_START': '2026-10-01', 'MAKE_CHARTS': False}, publish=True))
+    nman = json.loads((n.paths['run_dir'] / 'manifest.json').read_text()) if n is not None else {}
+    html = (n.paths['run_dir'] / 'report.html').read_text() if n is not None else ''
+    ok('a run with no final period, report included, is published to runs/<run_id>/ only, with the not-ready note',
+       code is None and n.paths['latest_dir'] is None and nman.get('distribution_ready') is False
+       and nman.get('latest_note') == f"not ready to distribute: latest/ was not changed; the files are in "
+                                      f"runs/{n.paths['run_id']}/" and 'is final yet' in html,
+       f"{code} {[nman.get(k) for k in ('distribution_ready', 'latest_note')]}")
+    ok('... and latest/ still holds the last ready run, byte for byte', files() == ready_files)
     again = run({**p, 'REPORT_TITLE': 'Service-ticket trends (again)', 'MAKE_CHARTS': False}, publish=True)
     lman = json.loads((latest / 'manifest.json').read_text())
     ok('a ready run still replaces latest/', again.paths['distribution_ready'] and again.paths['run_id'] not in (
@@ -429,6 +575,52 @@ def publishing(fx, truth):
     return r
 
 
+def short_words(fx, words, quick):
+    """Published runs that write texts the runs of section 5 do not: other cadences and baselines (the number words of
+    'the previous six two-month periods'), a report without charts, breakdowns without install cohorts (the cohort
+    chart's note) and an export that fires W09, W13, W27 and W28. main() reads every run of sections 5 and 5a in one
+    scanned_words() block, `words`, checked once at the end."""
+    print('5a. Short words the package writes')
+    local = TMP / 'request_types_split.csv'
+    local.write_text('trouble_code,category,group\nElectro/Mechanical,Deposit Door - Latch,Door\n'
+                     'Electro/Mechanical,Deposit Door - Sensor,Door\n', encoding='utf-8')
+
+    def drifted(header, rows):                   # the fixture renames a planned-work Trouble Code (W28)
+        col = {h: i for i, h in enumerate(header)}
+        for i, r in enumerate(rows):
+            opened = r[col['Date/Time Opened']]
+            if i % 400 == 0:                     # a Status outside the known values (W09)
+                r[col['Status']] = 'Escalated'
+            if r[col['Trouble Code Category']] == 'Deposit Door' and opened >= pd.Timestamp('2026-07-01'):
+                r[col['Trouble Code Category']] = ('Deposit Door - Latch', 'Deposit Door - Sensor')[i % 2]   # W27
+            r[col['Date/Time Opened']] = opened.strftime('%m/%d/%Y %I:%M %p')                             # W13
+        return rows
+    wfx = _derive(fixture('v_trouble_code_rename', variant='trouble_code_rename', scale=0.6)[0], 'v_short_words',
+                  drifted)
+    runs = [('2 months, the report without charts', fx, {'RERUN_FREQUENCY': '2 months'}),
+            ('monthly with BASELINE_MONTHS 6 and STRATIFY_BY without install_cohort, report and charts', fx,
+             {'RERUN_FREQUENCY': 'monthly', 'BASELINE_MONTHS': 6, 'STRATIFY_BY': ['family', 'model'],
+              'CATEGORY_DIMS': ['fleet', 'family'], 'MAKE_CHARTS': 'auto'}),
+            ('monthly with BASELINE_MONTHS 10, the report without charts', fx,
+             {'RERUN_FREQUENCY': 'monthly', 'BASELINE_MONTHS': 10}),
+            ('an export that fires W09, W13, W27 and W28, the report without charts', wfx,
+             {'REQUEST_TYPES_LOCAL': str(local)})]
+    if not quick:
+        runs += [(f'{n} months, the report without charts', fx, {'RERUN_FREQUENCY': f'{n} months'}) for n in (4, 6, 12)]
+    for i, (label, src, kw) in enumerate(runs, 1):
+        r, code = code_of(lambda: run(params(src, MAKE_REPORT=True, OUTPUT_DIR=str(TMP / 'out' / f'short_words_{i}'),
+                                             **kw), publish=True))
+        ok(f'{label}: published', r is not None and (r.paths or {}).get('run_dir') is not None, code)
+        if src is wfx and r is not None:
+            codes = {w['code'] for w in r.warnings}
+            ok('... and the export fires W09, W13, W27 and W28', {'W09', 'W13', 'W27', 'W28'} <= codes,
+               str(sorted(codes)))
+    found = unlisted_short_words(words)
+    ok("every run sections 5 and 5a publish writes no short word of the package's that a one-word account name may "
+       "not equal (an account named like it would stop every such run: privacy.account_safe_words)", not found,
+       where_read(words, found))
+
+
 def variants(base_runs, quick):
     print('6. Export drift')
     base = base_runs.get('3M calendar')
@@ -440,7 +632,11 @@ def variants(base_runs, quick):
              ('closed_only', {}, None, 'W26'), ('quarter_end_filter', {}, None, None),
              ('baseline_spike', {'RERUN_FREQUENCY': 'monthly'}, None, None), ('removed_2x', {}, None, None),
              ('blank_install', {}, None, 'W08'), ('blank_list_fields', {}, None, 'W22'),
-             ('missing_month', {}, None, 'W03'), ('missing_last_month', {'DATA_END': '2026-09-30'}, None, 'W03')]
+             ('missing_month', {}, None, 'W03'), ('missing_last_month', {'DATA_END': '2026-09-30'}, None, 'W03'),
+             ('missing_last_month', {'PERIOD_EDGES': ['2024-01-01', '2024-03-31', '2024-06-30', '2024-09-29',
+                                                      '2024-12-29', '2025-03-30', '2025-06-29', '2025-09-28',
+                                                      '2025-12-28', '2026-03-29', '2026-06-28', '2026-09-27'],
+                                     'DATA_END': '2026-09-26'}, None, 'W03')]
     if quick:
         cases = [c for c in cases if c[0] in ('title_rows', 'header_alias', 'mixed_dates', 'category_split',
                                               'trouble_code_rename', 'quarter_end_filter', 'missing_month',
@@ -462,7 +658,15 @@ def variants(base_runs, quick):
             w03 = [w for w in r.warnings if w['code'] == 'W03']
             ok('missing_month: the month with no rows is named, and the run is not marked ready to distribute',
                len(w03) == 1 and '2025-11' in w03[0]['message'] and bool(w03[0].get('blocking')), str(w03))
-        if variant == 'missing_last_month':
+        if variant == 'missing_last_month' and 'PERIOD_EDGES' in kw:
+            # 4-4-5 quarters, the last one ending with DATA_END 2026-09-26: September is partly covered, so the
+            # monthly check leaves it out, but the case rows stop on 2026-08-31, 26 days short (the run used to be
+            # ready, with a false fleet fall of about 24%)
+            w03 = [w for w in r.warnings if w['code'] == 'W03']
+            ok('missing_last_month with 4-4-5 PERIOD_EDGES and DATA_END 2026-09-26: the case rows stop 26 days short, '
+               'and the run is not marked ready to distribute', len(w03) == 1 and 'stop on 2026-08-31, 26 days '
+               'before DATA_END' in w03[0]['message'] and bool(w03[0].get('blocking')), str(w03))
+        elif variant == 'missing_last_month':
             # DATA_END declares a full 2026 Q3 whose September is missing: the last month is covered whole, so it is
             # checked (it used to be skipped as possibly partial, and the quarter read as a false fall of about 30%)
             w03 = [w for w in r.warnings if w['code'] == 'W03']
@@ -475,6 +679,17 @@ def variants(base_runs, quick):
                and door.not_tested_reason.str.contains('taxonomy').any())
             held = [w['message'] for w in r.warnings if w['code'] == 'W27']
             ok('category_split: W27 names no group whose total W04 already held back', not held, str(held))
+            # no Trouble Code changed: W04 says the unmapped tickets have new Categories under a Trouble Code the
+            # reference knows, and its fix leads with CATEGORY_ALIASES (it used to blame a renamed Trouble Code)
+            w04 = [w for w in r.warnings if w['code'] == 'W04']
+            ok('category_split: W04 blocks, names new Categories under a Trouble Code the reference knows '
+               '(Electro/Mechanical), and its fix leads with CATEGORY_ALIASES',
+               len(w04) == 1 and w04[0]['blocking'] and 'have a new Category under a Trouble Code the reference '
+               'knows (Electro/Mechanical): until they are classified the run cannot rule out planned, cancelled or '
+               'duplicate work recoded under that code' in w04[0]['message']
+               and 'renamed Trouble Code would' not in w04[0]['message']
+               and w04[0]['fix'].index('CATEGORY_ALIASES') < w04[0]['fix'].index('REQUEST_TYPES_LOCAL')
+               < w04[0]['fix'].index('TROUBLE_CODE_ALIASES'), str(w04))
         if variant == 'trouble_code_rename':
             # 'Preventive Maintenance' is read as the planned-work code 'Preventative Maintenance' (W28): planned work
             # stays planned, so nothing leaks into Unmapped or Other; Door keeps the planted Deposit Door rise, so it
@@ -504,7 +719,9 @@ def variants(base_runs, quick):
             ok('closed_only: not marked ready to distribute', any(w.get('blocking') for w in r.warnings))
     split_category(quick)
     renamed_planned_work()
+    unmapped_guard_cells()
     taxonomy_cohorts()
+    split_sibling_cohorts(quick)
     all_mapped()
     if base is not None:
         c = base.tables['changes']
@@ -616,12 +833,16 @@ def renamed_planned_work():
     c, k = r.tables['changes'], r.tables['cohort_contrasts']
     w04 = [w for w in r.warnings if w['code'] == 'W04']
     held = 'possible taxonomy change: '
-    ok('Scheduled Maintenance (a rename no spelling rule knows): W04 is blocking and points to TROUBLE_CODE_ALIASES, '
-       'and every all-ticket test and cohort row is held back with the share of unmapped tickets',
-       len(w04) == 1 and w04[0]['blocking'] and 'TROUBLE_CODE_ALIASES' in w04[0]['fix']
-       and c[c.issue_level == 'all'].not_tested_reason.str.startswith(held).all()
+    a = c[c.issue_level == 'all']
+    ok('Scheduled Maintenance (a rename no spelling rule knows): W04 is blocking, names the code and points to '
+       'TROUBLE_CODE_ALIASES first, no all-ticket test is made, the fleet\'s and every cohort row are held back with '
+       'the counts of unmapped tickets',
+       len(w04) == 1 and w04[0]['blocking'] and 'under a Trouble Code the reference does not know (Scheduled '
+       'Maintenance)' in w04[0]['message'] and w04[0]['fix'].index('TROUBLE_CODE_ALIASES')
+       < w04[0]['fix'].index('CATEGORY_ALIASES') and not a.eligible.any()
+       and a[a.stratum_dim == 'fleet'].not_tested_reason.str.startswith(f"{held}in 2026 Q3, ").all()
        and k[k.issue_level == 'all'].not_tested_reason.str.startswith(held).all() and not flagged_all(r),
-       f"{w04}; {sorted(set(c[c.issue_level == 'all'].not_tested_reason))}")
+       f"{w04}; {sorted(set(a.not_tested_reason))}")
     r = run(params(fx, TROUBLE_CODE_ALIASES={'Scheduled Maintenance': 'Preventative Maintenance'}, **lean))
     ok('... and TROUBLE_CODE_ALIASES classifies it: planned tickets as in the export, nothing held back, no all-ticket '
        'flag, ready to distribute', r.facts['tickets']['planned'] == truth['counts']['planned']
@@ -630,19 +851,134 @@ def renamed_planned_work():
        f"planned {r.facts['tickets']['planned']} of {truth['counts']['planned']}; flagged {flagged_all(r)}")
 
 
+def _derive(src, name, rewrite):
+    """A copy of fixture folder `src` as TMP/name whose case export rows pass through rewrite(header, rows), with the
+    workbook's created stamp (the export date) kept. Synthetic data only."""
+    import openpyxl
+    import make_trend_fixture as MF
+    dst = TMP / name
+    if (dst / 'truth.json').exists():
+        return dst
+    dst.mkdir(parents=True, exist_ok=True)
+    case = next(Path(src).glob('IPA_CaseHistory_*.xlsx'))
+    wb = openpyxl.load_workbook(case, read_only=True)
+    when = wb.properties.created
+    rows = wb['ipa_repair cases'].iter_rows(values_only=True)
+    header = list(next(rows))
+    rows = [list(r) + [None] * (len(header) - len(r)) for r in rows]
+    wb.close()
+    out = openpyxl.Workbook(write_only=True)
+    ws = out.create_sheet('ipa_repair cases')
+    for r in [header] + rewrite(header, rows):
+        ws.append(r)
+    MF._save(out, dst / case.name, when)
+    for p in Path(src).iterdir():
+        if p.name.startswith('IPA_Active_Equipment_list_') or p.name == 'truth.json':
+            shutil.copy2(p, dst / p.name)
+    return dst
+
+
+def unmapped_guard_cells():
+    """Each all-ticket cell is held back by its own unmapped tickets, in the latest period or in its pooled baseline,
+    and so is a cohort's all-ticket comparison over its window; W04 blocks when the fleet's cell (the analysed
+    population) is held back. 'PM Visit', a planned-work code no spelling rule knows, on model SV-48-2.0 from
+    2026-07-01, and on the 2017 installs from 2025-10-01 to 2026-06-30, stays under MAX_UNMAPPED_SHARE fleet-wide.
+    Before, the guard read one share of the latest period over every serial in the export, so no cell or cohort row
+    was held back: with MODEL_FILTER ['SV-48-2.0'] that model was flagged 1.74x higher, and the same code on every
+    other planned-work row of the baseline year only (gone in 2026 Q3) inflated the baseline, so the 2019 installs
+    were flagged lower at 0.38x, each in a run marked ready. (On the full-size fixture, the 2017 installs' planned
+    work under 'PM Visit' over the whole cohort window stood out at 1.76 times the rest of the fleet, in a run marked
+    ready.) Null fixture (no planted effect), planned work three quarters as common as unplanned tickets."""
+    import datetime as dt
+    import openpyxl
+    lean = {'STRATIFY_BY': ['install_cohort', 'model'], 'CATEGORY_DIMS': ['fleet']}
+    held = 'possible taxonomy change: '
+
+    def recode(pick):
+        """'PM Visit' for the planned-work rows that pick(rows, column positions by header) returns."""
+        def f(h, rows):
+            col = {name: i for i, name in enumerate(h)}
+            for r in pick([r for r in rows if r[col['Trouble Code']] == 'Preventative Maintenance'], col):
+                r[col['Trouble Code']] = 'PM Visit'
+            return rows
+        return f
+    src, _ = fixture('null_06_pm075', null=True, scale=0.6, pm_share=0.75)
+    wb = openpyxl.load_workbook(next(src.glob('IPA_Active_Equipment_list_*.xlsx')), read_only=True)
+    rows = wb[wb.sheetnames[0]].iter_rows(values_only=True)
+    h = list(next(rows))
+    installs_2017 = {str(r[h.index('Serial Number')]).strip() for r in rows
+                     if len(r) > h.index('Install Date') and getattr(r[h.index('Install Date')], 'year', 0) == 2017}
+    wb.close()
+    q4, q3 = dt.datetime(2025, 10, 1), dt.datetime(2026, 7, 1)
+    fx = _derive(src, 'v_pm_visit_model_and_cohort', recode(lambda pm, c: [
+        r for r in pm if (r[c['Model #']] == 'SV-48-2.0' and r[c['Date/Time Opened']] >= q3)
+        or (str(r[c['Serial #']]).strip() in installs_2017 and q4 <= r[c['Date/Time Opened']] < q3)]))
+    r = run(params(fx, **lean))
+    a = r.tables['changes'][lambda d: d.issue_level == 'all']
+    k = r.tables['cohort_contrasts'][lambda d: d.issue_level == 'all']
+    why = dict(zip(a.stratum_dim + '=' + a.stratum, a.not_tested_reason))
+    k17 = k[k.install_cohort == '2017'].not_tested_reason
+    ok('PM Visit on model SV-48-2.0 in 2026 Q3 and on the 2017 installs before it (each under MAX_UNMAPPED_SHARE of '
+       'the fleet): that model\'s all-ticket cell is held back by 2026 Q3, the 2017 installs\' by their baseline and '
+       'their cohort comparison by its window, with no all-ticket flag or cohort call-out, and the run is still ready '
+       'to distribute',
+       why.get('model=SV-48-2.0', '').startswith(f'{held}in 2026 Q3, ')
+       and why.get('model=SV-48-2.0', '').endswith('under a Trouble Code it does not know')
+       and 'in the baseline (2025 Q3 to 2026 Q2), ' in why.get('install_cohort=2017', '')
+       and len(k17) == 1 and k17.iloc[0].startswith(held) and not a.status.isin(['higher', 'lower']).any()
+       and not k.status.str.startswith('stands_out').any() and bool(a[a.stratum_dim == 'fleet'].eligible.all())
+       and not any(w['blocking'] for w in r.warnings),
+       f"{why.get('model=SV-48-2.0')}; {why.get('install_cohort=2017')}; cohort 2017 {list(k17)}; flagged "
+       f"{list(a[a.status.isin(['higher', 'lower'])].stratum)}; blocking {[w['code'] for w in r.warnings if w['blocking']]}")
+    r = run(params(fx, MODEL_FILTER=['SV-48-2.0'], **lean))
+    a = r.tables['changes'][lambda d: d.issue_level == 'all']
+    w04 = [w for w in r.warnings if w['code'] == 'W04']
+    ok('... and with MODEL_FILTER [\'SV-48-2.0\'] the fleet is that model: its cell is held back, no all-ticket flag, '
+       'and W04 blocks with the model\'s own counts, naming PM Visit',
+       len(w04) == 1 and w04[0]['blocking'] and 'under a Trouble Code the reference does not know (PM Visit)' in
+       w04[0]['message'] and a[a.stratum_dim == 'fleet'].not_tested_reason.str.startswith(held).all()
+       and not a.status.isin(['higher', 'lower']).any(), str(w04))
+    fx = _derive(src, 'v_pm_visit_baseline_only', recode(lambda pm, c: [
+        r for r in pm if dt.datetime(2025, 7, 1) <= r[c['Date/Time Opened']] < q3][1::2]))
+    r = run(params(fx, **lean))
+    c, k = r.tables['changes'], r.tables['cohort_contrasts']
+    a = c[c.issue_level == 'all']
+    w04 = [w for w in r.warnings if w['code'] == 'W04']
+    ok('PM Visit on half the planned-work rows of the baseline year only: W04 blocks naming the baseline, and the '
+       'fleet\'s cell and every cohort all-ticket row are held back, with no all-ticket flag',
+       len(w04) == 1 and w04[0]['blocking'] and 'in the baseline (2025 Q3 to 2026 Q2), ' in w04[0]['message']
+       and a[a.stratum_dim == 'fleet'].not_tested_reason.str.startswith(f'{held}in the baseline (').all()
+       and k[k.issue_level == 'all'].not_tested_reason.str.startswith(held).all()
+       and not a.status.isin(['higher', 'lower']).any(), str(w04))
+
+
 def taxonomy_cohorts():
     """The taxonomy gate holds back cohort rows as it holds back the time-trend tests. Before, a fleet-wide rename in
     2026 Q3 (category_split with both new names aliased to one, at five times the fixture's size) called out 2026
     installs on the new name at 2.84x the rest of the fleet and 17.5x the same age, though the time trend held the
     Category back. Null fixture (no planted effect), Deposit Door split from 2026-07-01: nothing mapped (W04 blocks
-    Door at every level), or the new names in REQUEST_TYPES_LOCAL (an appeared and a vanished Category hold back
-    Door's Categories). Split from 2025-07-01, the whole baseline uses the new names and the time-trend gate no
-    longer applies, but the old name stops within the cohort history: it is held back as a broken series."""
+    Door at every level), or the new names in REQUEST_TYPES_LOCAL (the appeared and the vanished Categories are held
+    back; Door's other Categories stay compared). Split from 2025-07-01, the whole baseline uses the new names and the
+    time-trend gate no longer applies, but the old name stops within the cohort history: it is held back as a broken
+    series. The window before (2026 Q2) is gated by its own comparison, under which the new names appeared."""
+    from ipa_trends import cohorts as COH
+    from ipa_trends import compare as CMP
     local = TMP / 'request_types_local.csv'
     local.write_text('trouble_code,category,group\nElectro/Mechanical,Deposit Door - Latch,Door\n'
                      'Electro/Mechanical,Deposit Door - Sensor,Door\n', encoding='utf-8')
     names = ['Deposit Door', 'Deposit Door - Latch', 'Deposit Door - Sensor']
     held = 'possible taxonomy change'
+    real_contrasts, real_comparison = COH.contrasts, CMP.comparison
+    gates, infos = {}, {}          # the taxonomy info each window's cohort rows got; each comparison's own info
+
+    def contrasts(ctx, pos, *a, **kw):
+        gates[pos] = kw.get('taxonomy')
+        return real_contrasts(ctx, pos, *a, **kw)
+
+    def comparison(ctx, pos, *a, **kw):
+        out = real_comparison(ctx, pos, *a, **kw)
+        infos[pos] = out[1]
+        return out
     for label, name, build, kw in (
             ('split in 2026 Q3, nothing mapped', 'v_category_split_null', {}, {}),
             ('split in 2026 Q3, new names in REQUEST_TYPES_LOCAL', 'v_category_split_null', {},
@@ -650,7 +986,13 @@ def taxonomy_cohorts():
             ('split from 2025-07-01, new names in REQUEST_TYPES_LOCAL', 'v_category_split_null_2025q3',
              {'split_from': '2025-07-01'}, {'REQUEST_TYPES_LOCAL': str(local)})):
         fx, _ = fixture(name, variant='category_split', null=True, scale=0.6, **build)
-        r = run(params(fx, **kw))
+        gates.clear()
+        infos.clear()
+        COH.contrasts, CMP.comparison = contrasts, comparison
+        try:
+            r = run(params(fx, **kw))
+        finally:
+            COH.contrasts, CMP.comparison = real_contrasts, real_comparison
         c, k = r.tables['changes'], r.tables['cohort_contrasts']
         out = k[k.status.str.startswith('stands_out')]
         ok(f'category_split null fixture, {label}: no cohort call-out', out.empty,
@@ -666,12 +1008,73 @@ def taxonomy_cohorts():
             ok(f'category_split null fixture, {label}: the time-trend gate does not apply to Door or Mechanical',
                not em.not_tested_reason.str.contains(held).any() and 'W27' not in {w['code'] for w in r.warnings},
                str(sorted(set(em.not_tested_reason[em.not_tested_reason.str.contains(held)]))))
+            # the window before is gated as the run that published it was: by 2026 Q2's own comparison, under which
+            # the new names appeared (it used to get 2026 Q3's, so 'also last window' could contradict that run)
+            prev, last = min(gates, default=None), max(gates, default=None)
+            ok(f'category_split null fixture, {label}: the window before gets its own comparison\'s taxonomy gate',
+               prev is not None and prev != last and gates[prev] is infos.get(prev)
+               and bool(infos[prev].get('taxonomy_appeared')) and not infos[last].get('taxonomy_appeared'),
+               str({p: (g or {}).get('taxonomy_appeared') for p, g in gates.items()}))
         else:
             want, all_held = k[(k.issue_group == 'Door') & (k.issue_level == 'category') & k.issue.isin(names)], False
+            other = k[(k.issue_group == 'Door') & (k.issue_level == 'category') & ~k.issue.isin(names)]
+            ok(f'category_split null fixture, {label}: Door\'s other Categories are still compared',
+               len(other) > 0 and not other.not_tested_reason.fillna('').str.startswith(held).any(),
+               str(sorted(set(other.not_tested_reason.dropna()))))
         ok(f'category_split null fixture, {label}: its cohort rows are held back as a possible taxonomy change',
            len(want) > 0 and want.not_tested_reason.str.startswith(held).all()
            and k[every].not_tested_reason.str.startswith(held).all() == all_held,
            str(sorted(set(want.not_tested_reason))))
+
+
+def split_sibling_cohorts(quick):
+    """A split Category holds back its own cohort rows only. The planted fixture with half of its Computer Board
+    tickets relabelled 'Main Board' from 2026-07-01, the new name in REQUEST_TYPES_LOCAL or left unmapped: Main Board
+    is held back, and the planted Touchscreen 2022-23 call-out still stands out (both cohorts at full size, one at
+    half size, as on the unsplit fixture). Before, every Electronics Category's cohort rows were held back."""
+    import datetime as dt
+    import numpy as np
+    import openpyxl
+    fx = TMP / 'v_computer_board_split'
+    if not fx.exists():
+        shutil.copytree(fixture('base')[0], fx)
+        case = next(fx.glob('IPA_CaseHistory_*.xlsx'))
+        wb = openpyxl.load_workbook(case)
+        ws = wb['ipa_repair cases']
+        head = [x.value for x in ws[1]]
+        i_cat, i_open = head.index('Trouble Code Category') + 1, head.index('Date/Time Opened') + 1
+        rng = np.random.default_rng(11)
+        for row in range(2, ws.max_row + 1):
+            opened = ws.cell(row, i_open).value
+            if ws.cell(row, i_cat).value == 'Computer Board' and isinstance(opened, dt.datetime) \
+                    and opened >= dt.datetime(2026, 7, 1) and rng.random() < 0.5:
+                ws.cell(row, i_cat).value = 'Main Board'
+        wb.save(case)
+    local = TMP / 'request_types_main_board.csv'
+    local.write_text('trouble_code,category,group\nElectronics,Main Board,Electronics\n', encoding='utf-8')
+    held = 'possible taxonomy change'
+    for label, kw in (('Main Board in REQUEST_TYPES_LOCAL', {'REQUEST_TYPES_LOCAL': str(local)}),
+                      ('Main Board unmapped', {})):
+        r = run(params(fx, EXTRACTED_AT='2026-11-15', **kw))
+        k = r.tables['cohort_contrasts']
+        ts, mb = k[k.issue == 'Touchscreen'].set_index('install_cohort'), k[k.issue == 'Main Board']
+        out = [y for y in ('2022', '2023') if ts.status.get(y) == 'stands_out_higher']
+        # Computer Board, with half its tickets left, is still compared and is not called out (nor is anything else)
+        others = k[k.status.str.startswith('stands_out') & ~(k.issue.isin(['Touchscreen', 'Electronics'])
+                                                              & k.install_cohort.isin(['2022', '2023']))]
+        ok(f'Computer Board split, {label}: Touchscreen {"2022 or 2023" if quick else "2022 and 2023"} installs '
+           'still stand out and nothing else does, Main Board is held back as a possible taxonomy change',
+           len(out) >= (1 if quick else 2) and not ts.not_tested_reason.fillna('').str.startswith(held).any()
+           and others.empty and len(mb) > 0 and mb.not_tested_reason.fillna('').str.startswith(held).all(),
+           f"Touchscreen 2022 {ts.status.get('2022')}, 2023 {ts.status.get('2023')}; others "
+           f'{list(zip(others.install_cohort, others.issue))[:6]}; Main Board '
+           f'{sorted(set(mb.not_tested_reason.fillna("")))}')
+        if kw:
+            w27 = [w['message'] for w in r.warnings if w['code'] == 'W27']
+            ok(f'Computer Board split, {label}: W27 names Main Board as the one Category whose install-cohort '
+               'comparisons were held back', len(w27) == 1 and w27[0].endswith(
+                   'their install-cohort comparisons were held back only for Electronics / Main Board'),
+               str(w27))
 
 
 def all_mapped():
@@ -738,13 +1141,21 @@ def notebook(fx):
     saved_tmp, tempfile.tempdir = tempfile.tempdir, str(nbtmp)
     for freq in ('quarterly', 'monthly', '5 months'):
         out = TMP / f'nb_{freq.replace(" ", "")}'
+        report = freq == '5 months'              # its report and email are read from its run folder
         argv = ['run', '--engine', 'notebook', '--set', f'RERUN_FREQUENCY={freq}', '--set',
                 f'CASE_EXPORTS={fx}/IPA_CaseHistory_*.xlsx', '--set',
                 f'EQUIPMENT_LISTS={fx}/IPA_Active_Equipment_list_*.xlsx', '--set', f'OUTPUT_DIR={out}', '--set',
-                'N_BOOT=400', '--set', 'MAKE_CHARTS=False', '--set', 'MAKE_REPORT=False', '--quiet']
-        rc = cli.main(argv)
+                'N_BOOT=400', '--set', 'MAKE_CHARTS=False', '--set', f'MAKE_REPORT={report}', '--quiet']
+        with scanned_words() as words:           # the executed notebook, scanned in this process
+            rc = cli.main(argv)
+        for run_dir in out.glob('runs/*'):       # the tables, manifest and report, scanned in the kernel
+            read_published(words, run_dir)
         ok(f'notebook headless at {freq}: exit 0', rc == 0, rc)
         ok(f'notebook headless at {freq}: executed notebook saved', bool(list(out.glob('runs/*/executed_notebook.ipynb'))))
+        found = unlisted_short_words(words)
+        files = 'tables, manifest, report and email' if report else 'tables and manifest'
+        ok(f"notebook headless at {freq}: the executed notebook and the {files} it published hold no short word of the "
+           "package's that an account name may not equal", not found, where_read(words, found))
     notebook_cell_and_images(fx, cli)
     ok('notebook headless: no temporary folder is left behind', not list(nbtmp.iterdir()), str(list(nbtmp.iterdir())))
     # BASE_DIR in a parameter file: the notebook reads and writes the folders the parameters name
@@ -947,10 +1358,16 @@ def privacy_scan(fx, null_fx):
                 r[c['Location']].value = 'Security'
             if i % 70 == 0:
                 r[c['Vendor Credentialing Notes']].value = 'Badge'
+            if i % 50 == 25:                  # plain text: dates, period labels, package words with a year
+                r[c['Location']].value = ('2026-01-01', '2026 Q3', 'Jul-Sep 2026', 'Main Floor')[i // 50 % 4]
+            if i % 70 == 35:
+                r[c['Vendor Credentialing Notes']].value = ('Training 2016', '2026-07-01', 'Q3 2025')[i // 70 % 3]
     wfx = edited(null_fx, 'words', trusted_words)
     code, hits = published(params(wfx, OUTPUT_DIR=str(TMP / 'out' / 'priv_words')))
     ok('null fixture whose one-word cities, locations and notes equal package or request-type words (Normal, Door, '
-       'Badge...) publishes with 0 privacy hits', code is None and hits == 0, f'{code} {hits}')
+       "Badge...), and whose locations and notes hold only dates, period labels or package words with a year "
+       "('2026-01-01', '2026 Q3', 'Training 2016'), publishes with 0 privacy hits", code is None and hits == 0,
+       f'{code} {hits}')
 
     def city_in_model(rows, c):
         by = {}
@@ -978,23 +1395,52 @@ def privacy_scan(fx, null_fx):
     ok('the null fixture publishes with 0 privacy hits (the default fixture: section 5)', code is None and hits == 0,
        f'{code} {hits}')
 
-    # every account name counts, whatever its length: a three-letter one and a fully numeric one (5 digits)
+    # account names count from one character: a three-letter one and a fully numeric one (5 digits); 'IPA' (a word the
+    # package writes, in the default title and the file names) and a cell holding 0 (a chart's tick label) are left
+    # out; 'Abc' and 'BH' are words of the package's docstrings only, which no output holds, so they are looked for;
+    # '2019' cannot be told apart from a year the package writes (left out), while a longer name keeps its year
+    year_name = 'Fake Memorial Hospital 2017'
+
     def accounts(rows, c):
         by = {}
         for r in rows:
             by.setdefault(r[c['Account Name']].value, []).append(r)
-        for name, new in zip(sorted(a for a, rs in by.items() if a and len(rs) >= 3), ('Zqx', '40917')):
+        for name, new in zip(sorted(a for a, rs in by.items() if a and len(rs) >= 3),
+                             ('Zqx', '40917', 'IPA', 0, 'Abc', 'BH', '2019', year_name)):
             for r in by[name]:
                 r[c['Account Name']].value = new
     afx = edited(fx, 'accounts', accounts)
     out = TMP / 'out' / 'priv_accounts'
-    code, hits = published(params(afx, OUTPUT_DIR=str(out), MAKE_REPORT=True, **lean))
-    ok("accounts named 'Zqx' and '40917' publish with 0 privacy hits (report included)", code is None and hits == 0,
-       f'{code} {hits}')
+    code, hits = published(params(afx, OUTPUT_DIR=str(out), MAKE_REPORT=True, MAKE_CHARTS='auto', **lean))
+    ok(f"accounts named 'Zqx', '40917', 'IPA', 0, 'Abc', 'BH', '2019' and '{year_name}' publish with 0 privacy hits "
+       "(report and charts included)", code is None and hits == 0, f'{code} {hits}')
+    man = [json.loads(m.read_text()) for m in out.glob('runs/*/manifest.json')]
+    ok('... and the manifest counts the three account names the scan left out (never the names)',
+       len(man) == 1 and man[0]['privacy'].get('account_names_left_out') == {
+           'short_trusted_words': 1, 'short_numbers': 1, 'like_generated_labels': 1}, str([m['privacy'] for m in man]))
+    out = TMP / 'out' / 'priv_title_year'
+    r, code = code_of(lambda: run(params(afx, OUTPUT_DIR=str(out), MAKE_REPORT=True,
+                                         REPORT_TITLE=f'Trends for {year_name}', **lean), publish=True))
+    ok('an account name ending in a year-like number typed into REPORT_TITLE stops publication (P01)', code == 'P01',
+       code)
+    ok('... and nothing is published', not list(out.glob('runs/*/manifest.json')) and not (out / 'latest').exists())
     out = TMP / 'out' / 'priv_short'
     r, code = code_of(lambda: run(params(afx, OUTPUT_DIR=str(out), MAKE_REPORT=True, REPORT_TITLE='Trends for Zqx',
                                          **lean), publish=True))
     ok('a three-letter account name typed into REPORT_TITLE stops publication (P01)', code == 'P01', code)
+    ok('... and nothing is published', not list(out.glob('runs/*/manifest.json')) and not (out / 'latest').exists())
+    out = TMP / 'out' / 'priv_abc'
+    r, code = code_of(lambda: run(params(afx, OUTPUT_DIR=str(out), MAKE_REPORT=True, REPORT_TITLE='Trends for Abc',
+                                         **lean), publish=True))
+    ok("an account named like a word of the package's docstrings (Abc) typed into REPORT_TITLE stops publication "
+       "(P01)", code == 'P01', code)
+
+    def bh_label(rows, c):
+        for r in [r for r in rows if r[c['Account Name']].value == 'BH'][:3]:
+            r[c['Model']].value = 'LVD BH'
+    out = TMP / 'out' / 'priv_bh'
+    r, code = code_of(lambda: run(params(edited(afx, 'bh', bh_label), OUTPUT_DIR=str(out), **lean), publish=True))
+    ok("an account named BH in a model label stops publication (P01)", code == 'P01', code)
     ok('... and nothing is published', not list(out.glob('runs/*/manifest.json')) and not (out / 'latest').exists())
 
     def numeric_label(rows, c):
@@ -1046,7 +1492,9 @@ def main(argv=None):
     runs = cadences(fx, a.quick)
     planted(fx, truth, runs, null_fx)
     cohort_rule(fx, a.quick)
-    publishing(fx, truth)
+    with scanned_words() as words:               # every run sections 5 and 5a publish; short_words() checks them
+        publishing(fx, truth)
+        short_words(fx, words, a.quick)
     privacy_scan(fx, null_fx)
     variants(runs, a.quick)
     if not a.no_notebook:

@@ -272,25 +272,65 @@ def closed_only_check(tickets, extracted, warn, days=14, at_least=30):
                  blocking=True)
 
 
-def unmapped_blocks(warn, cinfo, latest_label):
-    """W04 becomes blocking when the latest period's unmapped combinations exceed MAX_UNMAPPED_SHARE of its unplanned
-    tickets (compare.unmapped_guard): the run cannot tell a renamed planned-work code, which would count planned work
-    as unplanned tickets, from a renamed or split Category, so the all-ticket tests were held back and the numbers
-    may be wrong until the new codes are classified."""
-    n, of = cinfo['unmapped_tickets_latest'], cinfo['unplanned_tickets_latest']
-    text = (f'in {latest_label}, {n:,} of the {of:,} unplanned tickets ({100 * n / of:.1f}%) have such a combination: '
-            'a possible taxonomy change (a renamed Trouble Code would count planned work as unplanned tickets), so no '
-            'change or cohort difference in all unplanned tickets was tested and the run is not marked ready to '
-            'distribute')
-    fix = ('classify the new codes (see unmapped.csv): map a renamed Trouble Code to the old one in '
-           'TROUBLE_CODE_ALIASES, a renamed or split Category to the old one in CATEGORY_ALIASES, and add genuinely '
-           'new Trouble Code x Category combinations to REQUEST_TYPES_LOCAL')
+def unmapped_blocks(warn, cinfo, latest_label, max_share=None):
+    """W04 becomes blocking when the fleet's all-ticket cell, the analysed population (the models in MODEL_FILTER
+    when it is set), is held back by its own unmapped tickets: more than MAX_UNMAPPED_SHARE of its unplanned tickets
+    in the latest period, or in its pooled baseline, have a Trouble Code x Category missing from the reference
+    (compare.unmapped_guard). The message names the period and the counts. When every one of those tickets is under
+    a Trouble Code the reference knows, they have new Categories (a renamed or split Category, most often), and the
+    fix text leads with CATEGORY_ALIASES; when some are under a Trouble Code it does not know, a renamed Trouble Code
+    may count planned work as unplanned tickets, and the fix text leads with TROUBLE_CODE_ALIASES. Either way the run
+    cannot rule out planned, cancelled or duplicate work among them until they are classified, so the fleet's
+    all-ticket test and every cohort's all-ticket row were held back, and the numbers may be wrong. (A breakdown's
+    all-ticket cell is held back by its own unmapped tickets, and says so in its own reason.)"""
+    where = {'latest': f'in {latest_label}', 'baseline': f"in the baseline ({cinfo.get('unmapped_baseline_label')})"}
+    over = cinfo.get('unmapped_exceeded') or ['latest']
+    parts, n_all, k_all = [], 0, 0
+    for span in over:
+        n, of = cinfo[f'unmapped_tickets_{span}'], cinfo[f'unplanned_tickets_{span}']
+        share = f'{100 * n / of:.1f}%'
+        if max_share is not None:
+            share = CMP._pct_over(n / of, max_share, share)            # 5.04%, never 5.0% against a 5% limit
+        parts.append(f'{where[span]}, {n:,} of the {of:,} unplanned tickets ({share})')
+        n_all, k_all = n_all + n, k_all + cinfo.get(f'unknown_code_tickets_{span}', 0)
+    counts = ' and '.join(parts)
+    known, unknown = cinfo.get('unmapped_codes_known') or [], cinfo.get('unmapped_codes_unknown') or []
+    held = ("so neither the fleet's change in all unplanned tickets nor any cohort difference in them was tested, and "
+            'the run is not marked ready to distribute')
+    one = n_all == 1 and len(over) == 1                       # '1 of the 19 unplanned tickets (5.3%) has ...'
+    has = 'has' if one else 'have'
+    if not k_all:
+        text = (f'{counts} {has} a new Category under a Trouble Code the reference knows{_named(known)}: until '
+                f'{"it is" if one else "they are"} classified the run cannot rule out planned, cancelled or duplicate '
+                f'work recoded under {"that code" if len(known) <= 1 else "those codes"}, {held}')
+        fix = ('classify the new Categories (see unmapped.csv): a renamed or split Category: map each new name to the '
+               'old one in CATEGORY_ALIASES; a genuinely new Category of unplanned work: add it to '
+               'REQUEST_TYPES_LOCAL; a renamed Trouble Code: map it to the old one in TROUBLE_CODE_ALIASES')
+    else:
+        split = (f'{"" if one else "all "}under a Trouble Code the reference does not know{_named(unknown)}'
+                 if k_all == n_all else
+                 f'{k_all:,} under a Trouble Code the reference does not know{_named(unknown)} and '
+                 f'{n_all - k_all:,} with a new Category under one it knows{_named(known)}')
+        text = (f'{counts} {has} such a combination, {split}: a possible taxonomy change (a renamed Trouble Code '
+                f'would count planned work as unplanned tickets), {held}')
+        fix = ('classify the new codes (see unmapped.csv): map a renamed Trouble Code to the old one in '
+               'TROUBLE_CODE_ALIASES, a renamed or split Category to the old one in CATEGORY_ALIASES, and add genuinely '
+               'new Trouble Code x Category combinations to REQUEST_TYPES_LOCAL')
     for w in warn.items:
         if w['code'] == 'W04':
             w.update(message=f"{w['message']}; {text}", fix=fix, blocking=True)
             return
     warn.add('W04', f'Trouble Code x Category combinations are missing from the request-type reference; {text}', fix,
              blocking=True)
+
+
+def _named(codes, at_most=3):
+    """' (A, B and C)' for up to `at_most` Trouble Codes, ' (A, B, C and 2 more)' beyond; '' for none."""
+    codes = [str(x) for x in codes]
+    if not codes:
+        return ''
+    shown = codes[:at_most] + ([f'{len(codes) - at_most} more'] if len(codes) > at_most else [])
+    return f' ({shown[0]})' if len(shown) == 1 else f' ({", ".join(shown[:-1])} and {shown[-1]})'
 
 
 def _run(P, verbose, out):
@@ -343,7 +383,8 @@ def _run(P, verbose, out):
                  'add the current equipment list')
     if newest > d1 + pd.Timedelta(days=60):
         warn.add('W07', f'the newest equipment list ({newest:%Y-%m-%d}) is more than 60 days newer than the case '
-                        'data; machines removed in between are missing from it', 'use the list from the export date')
+                        'data; machines removed in between are missing from it',
+                 'use the list dated nearest the end of the case data (DATA_END, when it is set)')
 
     # clusters: list accounts labelled as common.build_maps / extend_maps number them
     labels = INP.account_labels(ticket_accounts, ledger.account)
@@ -364,11 +405,11 @@ def _run(P, verbose, out):
         warn.add('W17', f'{near} serial(s) with tickets are missing from the equipment list but would match it if case '
                         'or leading zeros were ignored; they are left out, as in the original analysis',
                  'check whether either export changed how serial numbers are written')
-    completeness_check(tickets.loc[~outside, 'ts'], d0, d1, warn)
 
     # the reporting grid, its label quality and statuses
     grid = CAD.period_grid(P.cadence, d0, d1, P.YEAR_START_MONTH, P.FISCAL_YEAR_NAMED_BY, P.ANCHOR_DATE,
                            P.PERIOD_EDGES)
+    completeness_check(tickets.loc[~outside, 'ts'], d0, d1, warn, grid)
     unplanned_window = tickets[tickets.unplanned & ~outside]
     grid = label_quality(grid, unplanned_window, P)
     grid = CAD.assign_statuses(grid, d0, d1, extracted, P.LABEL_LAG_DAYS,
@@ -382,14 +423,17 @@ def _run(P, verbose, out):
     say(f'Computing exposure for {len(pop):,} machines over {len(grid)} {P.cadence.plural}')
     mp, outside_t = EXP.machine_periods(pop, t, grid, catalog, dims)
     if outside_t:
-        warn.add('W25', f'{outside_t} ticket(s) fall outside the reporting periods (PERIOD_EDGES)')
+        warn.add('W25', f'{outside_t} ticket(s) fall outside the reporting periods (PERIOD_EDGES); they, and the '
+                        'machine-months outside the periods, are left out',
+                 'set PERIOD_EDGES to span the data, or set DATA_START to the first edge and DATA_END to the day '
+                 'before the last edge')
     model_stratum, model_desc, pool_label = RT.pool_models(mp, grid, latest_pos, P)
     mp['model_stratum'] = mp.model.map(model_stratum)
     if P.MODEL_FILTER:
         mp = mp[mp.model.isin(P.MODEL_FILTER)].reset_index(drop=True)
     checks = list(popres['checks'])
     if not P.MODEL_FILTER:          # with a model filter the machine-period frame is a subset by design
-        checks += EXP.invariants(pop, t, mp, grid, catalog, outside_t)
+        checks += EXP.invariants(pop, t, mp, grid, catalog, outside_t, explicit=P.PERIOD_EDGES is not None)
 
     say('Computing rates')
     category_dims = list(P.CATEGORY_DIMS)
@@ -412,9 +456,9 @@ def _run(P, verbose, out):
         say(f'Comparing {grid.label[latest_pos]} with its baseline')
         changes, cinfo = CMP.comparison(ctx, latest_pos)
         prev_pos = max([p for p in range(latest_pos) if grid.status[p] == 'final'], default=None)
-        prev = None
+        prev, pinfo = None, None
         if prev_pos is not None:
-            prev, _ = CMP.comparison(ctx, prev_pos, tau2=cinfo['tau2'])
+            prev, pinfo = CMP.comparison(ctx, prev_pos, tau2=cinfo['tau2'])
         changes = CMP.add_sustained(changes, prev)
         mon = changes[(changes.stratum_dim == 'fleet') & (changes.issue == FU.MONITORING)]
         if len(mon) and mon.tickets_latest.iloc[0] == 0 and cinfo['baseline_positions'] and \
@@ -427,24 +471,30 @@ def _run(P, verbose, out):
                                changes.itertuples()]
         if not cinfo['enough']:
             warn.add('W15', f'only {len(k)} of {cinfo["baseline_intended"]} baseline {P.cadence.plural} are final, '
-                            'so no change is tested', 'a longer case export gives a full baseline')
+                            'so no change is tested',
+                     'a longer case export gives a full baseline' if P.PERIOD_EDGES is None else
+                     'add edges before the first one to PERIOD_EDGES, or use a longer case export')
         if cinfo.get('all_tickets_held_back'):
-            unmapped_blocks(warn, cinfo, grid.label[latest_pos])
+            unmapped_blocks(warn, cinfo, grid.label[latest_pos], P.MAX_UNMAPPED_SHARE)
         # groups whose Category-level tests the appeared / vanished rule held back while their totals stayed tested;
         # groups that unmapped combinations block at every level are W04's (their totals are not tested either)
         held = cinfo.get('taxonomy_moved_groups') or []
         if held:
-            # group names only: the Categories themselves are listed in facts.json
+            # group names (the Categories themselves are listed in facts.json), and the Categories whose install-cohort
+            # comparisons the rule held back: only those it names (cohorts.taxonomy_reasons)
+            named = [f'{g} / {k}' for g, k in COH.held_categories(catalog, cinfo) if g in held]
             warn.add('W27', f'Category-level tests were held back in {len(held)} group(s) ({", ".join(held)}): a '
                             'Category under a Trouble Code that maps to them appeared in or disappeared from '
                             f'{grid.label[latest_pos]} against the baseline; the totals of those groups were still '
-                            'tested',
+                            'tested' + (f', and their install-cohort comparisons were held back only for '
+                                        f'{", ".join(named)}' if named else ''),
                      'if a Category was renamed or split, map each new name to the old one in CATEGORY_ALIASES so its '
                      'series continues; use REQUEST_TYPES_LOCAL only for genuinely new combinations')
         say('Comparing install cohorts')
-        # the comparison's taxonomy gate holds back cohort rows too, in this window and in the one before it
+        # the comparison's taxonomy gate holds back cohort rows too; the window before uses its own comparison's gate,
+        # as the run that published it did, so 'also last window' never contradicts that run
         contrasts, kinfo = COH.contrasts(ctx, latest_pos, taxonomy=cinfo)
-        prevc = COH.contrasts(ctx, prev_pos, taxonomy=cinfo)[0] if prev_pos is not None else None
+        prevc = COH.contrasts(ctx, prev_pos, taxonomy=pinfo)[0] if prev_pos is not None else None
         contrasts = COH.add_persisting(contrasts, prevc)
         if not contrasts.empty:
             contrasts['sentence'] = [COH.sentence(r) for r in contrasts.itertuples()]   # each row's own window
@@ -505,12 +555,79 @@ def case_months(ts, d0, d1):
     return counts.reindex(pd.period_range(first, last, freq='M'), fill_value=0).astype(int)
 
 
-def completeness_check(ts, d0, d1, warn):
+EDGE_GAP_ROWS = 30          # W03: a stretch at a declared end of the window where at least this many case rows,
+EDGE_GAP_SHARE = 0.05       # and at least this share of the reporting period's business days, find no case row
+EDGE_GAP_MONTHS = 3         # the usual rate: the fully covered months nearest the stretch
+
+
+def edge_gaps(ts, d0, d1, full_months, periods=None, at_least=EDGE_GAP_ROWS, share=EDGE_GAP_SHARE):
+    """The ends of the window [d0, d1) that the case rows stop short of: 'end' for the stretch after the last row's
+    day up to d1, 'start' for the stretch from d0 up to the first row's day. An end taken from the rows themselves (no
+    DATA_END or DATA_START) leaves no stretch. Rows are expected at the usual rate, the median rows per business day
+    over the EDGE_GAP_MONTHS fully covered months nearest the stretch that it does not reach (`full_months`, months
+    without rows left out; over the rows' own span when there are none), so a volume that drifted over the years is
+    judged at its recent level. Weekends and US federal holidays count for nothing, so a stretch of them alone never
+    counts.
+
+    With `periods` (period_start, period_end, label: the reporting grid), a stretch counts when, in a period that the
+    window covers whole (one that can be final, compared and pooled into a baseline), it takes at least `share` of the
+    period's business days and would hold at least `at_least` rows: a day or two missing moves a quarter's rate by a
+    few per cent, far below a call-out, and a period the window covers only in part (the first one, partial, or the
+    last one, in progress) is never compared. Without `periods`, a stretch counts when it would hold `at_least` rows.
+
+    Returns [(side, the last or first row's day, days in the stretch, expected rows, business days, the most affected
+    period's label or None, its business days in the stretch, its business days)]."""
+    days = pd.to_datetime(pd.Series(ts))
+    if getattr(days.dt, 'tz', None) is not None:
+        days = days.dt.tz_localize(None)
+    days = days.dt.normalize()
+    days = days[(days >= d0) & (days < d1)]
+    if days.empty:
+        return []
+    first, last = days.min(), days.max()
+    span, business = stats.day_types(d0, d1)
+    t = pd.DataFrame({'rows': days.value_counts().reindex(span, fill_value=0).to_numpy(),
+                      'month': span.to_period('M')}, index=span)[business]
+    per = t[t.month.isin(full_months)].groupby('month').rows.agg(['sum', 'size'])
+    per = per[per['sum'] > 0]
+    own = t[(t.index >= first) & (t.index <= last)]
+
+    def n_business(a, b):
+        return int(((t.index >= a) & (t.index < b)).sum())
+    out = []
+    for side, day, a, b in (('end', last, last + pd.Timedelta(days=1), d1), ('start', first, d0, first)):
+        n_bus = n_business(a, b)
+        if not n_bus:
+            continue
+        near = (per[(per.index + 1).to_timestamp() <= a].tail(EDGE_GAP_MONTHS) if side == 'end' else
+                per[per.index.to_timestamp() >= b].head(EDGE_GAP_MONTHS))
+        rate = float((near['sum'] / near['size']).median()) if len(near) else own.rows.sum() / max(len(own), 1)
+        if periods is None:
+            if rate * n_bus >= at_least:
+                out.append((side, day, (b - a).days, rate * n_bus, n_bus, None, None, None))
+            continue
+        worst = None
+        whole = periods[(periods.period_start >= d0) & (periods.period_end <= d1) &
+                        (periods.period_start < b) & (periods.period_end > a)]
+        for ps, pe, label in zip(whole.period_start, whole.period_end, whole.label):
+            n_in, n_p = n_business(max(a, ps), min(b, pe)), n_business(ps, pe)
+            if n_p and n_in >= share * n_p and rate * n_in >= at_least and (worst is None
+                                                                             or n_in / n_p > worst[1] / worst[2]):
+                worst = (label, n_in, n_p)
+        if worst:
+            out.append((side, day, (b - a).days, rate * n_bus, n_bus) + worst)
+    return out
+
+
+def completeness_check(ts, d0, d1, warn, grid=None):
     """W03 (blocking): a month with far fewer case rows than usual, or none at all, suggests a broken or partial
     export. Every month that the window [d0, d1) covers fully counts, months with no rows included (a groupby over
     the rows would skip those), and so does an edge month when the window covers it whole: the first month when d0
     is its first day, the last when d1 is the first day of the next month (a declared DATA_END at a month's end). A
-    partly covered edge month stays out of the check and of the typical (median) month."""
+    partly covered edge month stays out of the monthly check and of the typical (median) month. The case rows must
+    also reach a declared end of the window (edge_gaps, judged against the period of `grid` the stretch falls in):
+    rows that stop on Sep 9 under a DATA_END of Sep 30, or on Aug 31 under a DATA_END of Sep 14, leave a stretch the
+    monthly check alone misses (a month at 23% of the usual count, a partly covered month)."""
     def naive(x):
         x = pd.Timestamp(x)
         return x.tz_localize(None) if x.tzinfo is not None else x
@@ -519,10 +636,22 @@ def completeness_check(ts, d0, d1, warn):
     full = months[covered]
     typical = full[full > 0].median() if (full > 0).any() else 0
     low = full[full < 0.2 * typical]
-    if len(low):
-        warn.add('W03', f'{len(low)} month(s) hold under 20% of the usual number of case rows ('
-                        f'{", ".join(str(m) for m in low.index)}); the export may be incomplete',
-                 'export the full date range again', blocking=True)
+    parts = [f'{len(low)} month(s) hold under 20% of the usual number of case rows ('
+             f'{", ".join(str(m) for m in low.index)})'] if len(low) else []
+    periods = None if grid is None else pd.DataFrame({'period_start': [naive(x) for x in grid.period_start],
+                                                       'period_end': [naive(x) for x in grid.period_end],
+                                                       'label': list(grid.label)})
+    gaps = edge_gaps(ts, naive(d0), naive(d1), full.index, periods)
+    for side, day, n_days, n, n_bus, label, n_in, n_p in gaps:
+        bound = ('DATA_END', naive(d1) - pd.Timedelta(days=1)) if side == 'end' else ('DATA_START', naive(d0))
+        of = f', {n_in} of the {n_p} business days of {label}' if label else ''
+        parts.append(f'the case rows {"stop" if side == "end" else "start"} on {day:%Y-%m-%d}, {n_days} '
+                     f'day{"s" if n_days != 1 else ""} {"before" if side == "end" else "after"} {bound[0]} '
+                     f'({bound[1]:%Y-%m-%d}; about {n:,.0f} rows expected in between{of})')
+    if parts:
+        warn.add('W03', '; '.join(parts) + '; the export may be incomplete',
+                 'export the full date range again' + (', and set DATA_START and DATA_END only to days the export '
+                                                       'covers' if gaps else ''), blocking=True)
     return low
 
 
@@ -634,19 +763,45 @@ def real_strings(P):
     return PRIV.real_sets(names, ids, cases, private)
 
 
+# markup that can sit inside a name in a notebook's text (shown_forms): ANSI colour codes, HTML tags and comments, and
+# the inline tags and Markdown marks (*, ~, `) that can split a word without a visible space
+ANSI = re.compile(r'\x1b\[[0-9;]*[A-Za-z]')
+TAG = re.compile(r'<!--.*?-->|<[!/?]?[A-Za-z][^<>]*>', re.DOTALL)
+INLINE_TAG = re.compile(r'<!--.*?-->|</?(?:a|abbr|b|bdi|bdo|big|cite|code|data|del|dfn|em|font|i|ins|kbd|mark|nobr|q|'
+                        r's|samp|small|span|strike|strong|sub|sup|time|tt|u|var|wbr)\b[^<>]*>', re.I | re.DOTALL)
+MARK = re.compile(r'[*~`]')
+
+
+def shown_forms(text):
+    """The forms of a notebook text that the privacy scan reads: the text as it is stored and as it is displayed.
+    Displayed means without ANSI colour codes and with HTML character references decoded (&amp;, &#39;), once as it
+    is, once with every tag replaced by a space (a chart label wrapped with <br>), and once with inline tags and
+    Markdown marks removed (<b>Fa</b>ke, Fa**ke**) and the other tags replaced by a space, so that a table's cells
+    stay apart and their numbers do not run together into a new one. Text escaped twice (HTML shown as text, an
+    iframe's srcdoc) is decoded once more."""
+    import html
+    plain = ANSI.sub('', text)
+    forms = {text, plain}
+    for s in (plain, html.unescape(plain)):
+        forms |= {html.unescape(s), html.unescape(TAG.sub(' ', s)),
+                  html.unescape(MARK.sub('', TAG.sub(' ', INLINE_TAG.sub('', s))))}
+    return forms
+
+
 def scan_notebook(P, path):
     """Number of places in an executed notebook that show a real identifier. Everything the filed copy keeps is read:
     every cell's source (Markdown and code, cells a user added included), every text output (tracebacks too) and
     the metadata (the notebook's, each cell's and each output's), except the kernel's description and Jupyter's
     execution timestamps, which the machine writes. The filed copy keeps no image, attachment or data: URI
     (cli._prepare_filed_copy), as an image can show a name that no text holds; should a notebook still hold them, SVG
-    text and the text of attachments are read too. The notebook's own wording is package text (notebook_text.py), so
-    it is trusted like every other package string."""
+    text and the text of attachments are read too. Every text is read as it is and as it is displayed (shown_forms),
+    so an escaped name (&amp;) or markup inside a name (a <br> in a chart label, <b> inside a word, a colour code)
+    does not hide it. The notebook's own wording is package text (notebook_text.py), so it is trusted like every other
+    package string."""
     import base64
     import binascii
     import nbformat
     nb = nbformat.read(str(path), as_version=4)
-    ansi = re.compile(r'\x1b\[[0-9;]*[A-Za-z]')
 
     def joined(v):
         return ''.join(v) if isinstance(v, list) else str(v)
@@ -683,6 +838,7 @@ def scan_notebook(P, path):
             texts += bundle(o.get('data')) + [str(s) for s in FX.json_strings(o.get('metadata') or {})]
             if o.get('output_type') == 'error':
                 texts += [str(o.get('ename', '')), str(o.get('evalue', ''))]
-                texts += [ansi.sub('', str(t)) for t in o.get('traceback', [])]
+                texts += [str(t) for t in o.get('traceback', [])]
+    texts = [form for t in texts if isinstance(t, str) for form in shown_forms(t)]
     hits = PRIV.scan_texts(texts, PRIV.output_strings(real_strings(P), P), 'notebook')   # the publish scan's words
     return int(sum(hits.values()))

@@ -28,10 +28,11 @@ is 'oldest' and 'Unknown' is 'undated': both are shown but never called out.
 The cohorts in between are 'interior'. When no cohort after the oldest is testable for an issue, the newest dated
 cohort is 'newest' and none is 'too_new'.
 
-A cohort row is held back, as the time-trend cells are, when the taxonomy may have changed: the comparison's taxonomy
-gate, and a Category whose fleet series starts or stops within the history, which the same-age ratio spans
-(taxonomy_reasons, broken_series). A cohort 'stands out' (higher) when at least MIN_EXPECTED tickets are expected,
-the window's labels are complete, and:
+A cohort row is held back when the taxonomy may have changed: by the comparison's taxonomy gate (at the Category
+level only for the Categories it names and the unmapped Categories themselves, where the time trend holds back the
+whole group's Categories), and for a Category whose fleet series starts or stops within the history, which the
+same-age ratio spans (taxonomy_reasons, broken_series). A cohort 'stands out' (higher) when at least MIN_EXPECTED
+tickets are expected, the window's labels are complete, and:
 
   - an interior cohort is at least 1 + MIN_CONTRAST times the rest of the fleet and at least 1 + MIN_CONTRAST / 2
     times both the newer and the older installs: a peak in the install-date profile. A peak rules out an age effect
@@ -57,11 +58,13 @@ import warnings
 import numpy as np
 import pandas as pd
 
+from . import compare as CMP
 from . import rates as RT
 from . import stats
 from .definitions import association_copy as A
 from .definitions import fleet_exposure_copy as FX
 from .definitions import followups_copy as FU
+from .exposure import UNKNOWN_CODE_COL, UNMAPPED_COL
 from .inputs import UNKNOWN, UNMAPPED
 
 MIN_COMPARATOR_MONTHS = 100
@@ -70,6 +73,9 @@ MAX_DROPPED = 0.25
 SAME_AGE_HISTORY_MONTHS = 24        # final history an interior cohort's same-age check needs
 NEWER_SIDE_MIN_EXPECTED = 40        # newer installs expecting fewer tickets are too few for the newer-installs
                                     # comparison: such a cohort is compared like the newest one
+TAXONOMY_APPEARED = 'possible taxonomy change (this Category appeared in the latest period)'
+TAXONOMY_VANISHED = 'possible taxonomy change (this Category disappeared from the latest period)'
+TAXONOMY_UNMAPPED = 'possible taxonomy change (this Category is missing from the request-type reference)'
 
 
 def same_age_table(O, M, min_comparator=MIN_COMPARATOR_MONTHS):
@@ -228,11 +234,39 @@ def broken_series(mp, hist, win, keys, min_expected):
     return [k for k in keys if bool(broken[k])]
 
 
+def named_categories(taxonomy):
+    """The Categories the comparison's taxonomy gate names: (the names of those that appeared, the issue keys of
+    those that vanished, the issue keys of the unmapped Categories in the groups whose Category level unmapped
+    combinations block), from its [Trouble Code, Category] and [group, Category] pairs (compare.taxonomy_blocked),
+    never from the display text, since a Trouble Code or Category may hold ' / '."""
+    tax = taxonomy or {}
+    return ({cat for _, cat in tax.get('taxonomy_appeared_pairs') or []},
+            {f'category|{g}|{cat}' for g, cat in tax.get('taxonomy_vanished_pairs') or []},
+            {f'category|{g}|{cat}' for g, cat in tax.get('taxonomy_unmapped_pairs') or []})
+
+
+def held_categories(catalog, taxonomy):
+    """(group, Category) of each Category whose cohort rows taxonomy_reasons holds back because the comparison names
+    it (appeared or vanished). catalog: one row per issue key (exposure.issue_catalog)."""
+    why = taxonomy_reasons(catalog, taxonomy)
+    keep = why.isin([TAXONOMY_APPEARED, TAXONOMY_VANISHED])
+    return list(zip(catalog.issue_group[keep], catalog.issue[keep]))
+
+
 def taxonomy_reasons(c, taxonomy, broken=()):
-    """Why the taxonomy gate holds back each cohort row ('' where it does not), as the comparison holds back its
-    cells: every level of taxonomy_blocked_groups (unmapped combinations), the Category level of
+    """Why the taxonomy gate holds back each cohort row ('' where it does not): every level of
+    taxonomy_blocked_groups (unmapped combinations); at the Category level, only the Categories the comparison names
+    (taxonomy_appeared, by name, and taxonomy_vanished) within the groups of
     taxonomy_blocked_category_groups (new Categories, or one that appeared or disappeared: taxonomy_moved_groups),
-    the all-ticket rows when all_tickets_held_back gives a reason, and the Categories in `broken` (broken_series).
+    and the unmapped Categories of the groups whose Category level unmapped combinations block (a new name that
+    takes over step by step never appears, and its cohorts lived at different times under different names, which
+    inflates its newest cohorts' ratios); the all-ticket rows when all_tickets_held_back gives a reason, and the
+    Categories in `broken` (broken_series).
+
+    The time trend holds back the Category level of those groups whole; cohort rows need not. Interior cohorts are
+    compared within one window, so a level shift that every cohort shares cannot make or hide a peak, and a split
+    leaves the series of the group's other Categories intact: Touchscreen's 2022-23 call-out survives a split of
+    Computer Board (which used to hold back every Electronics Category for up to four quarterly runs).
 
     c: rows with issue_key, issue_level and issue_group; taxonomy: the comparison's info (or None)."""
     tax = taxonomy or {}
@@ -240,11 +274,13 @@ def taxonomy_reasons(c, taxonomy, broken=()):
     new_cats = set(tax.get('taxonomy_blocked_category_groups') or []) - moved
     held_all = tax.get('all_tickets_held_back') or ''
     cat = c.issue_level == 'category'
+    appeared, vanished, unmapped = named_categories(tax)
+    name = c.issue_key.str.split('|', n=2).str[-1]             # the Category, on Category-level rows
     rules = [(c.issue_group.isin(set(tax.get('taxonomy_blocked_groups') or [])) & (c.issue_level != 'all'),
               'possible taxonomy change (unmapped Categories)'),
-             (c.issue_group.isin(new_cats) & cat, 'possible taxonomy change (new Categories in this group)'),
-             (c.issue_group.isin(moved) & cat, 'possible taxonomy change (a Category in this group appeared or '
-                                               'disappeared)'),
+             (cat & c.issue_group.isin(new_cats | moved) & name.isin(appeared), TAXONOMY_APPEARED),
+             (cat & c.issue_group.isin(new_cats | moved) & c.issue_key.isin(vanished), TAXONOMY_VANISHED),
+             (cat & c.issue_group.isin(new_cats) & c.issue_key.isin(unmapped), TAXONOMY_UNMAPPED),
              (c.issue_key.isin(list(broken)), 'possible taxonomy change (this Category starts or stops within the '
                                               'history)'),
              ((c.issue_level == 'all') & bool(held_all), held_all)]
@@ -364,8 +400,8 @@ def _chunk_rows(ctx, cohorts, order, bands, kk, win, hist, set_name):
 def contrasts(ctx, latest_pos, months=None, taxonomy=None):
     """Cohort profile and contrasts for the window ending with `latest_pos`. Returns (DataFrame, info).
 
-    taxonomy: the comparison's info (compare.comparison). Its taxonomy gate holds back cohort rows as it holds back
-    the time-trend cells: every level of taxonomy_blocked_groups, the Category level of
+    taxonomy: the comparison's info (compare.comparison). Its taxonomy gate holds back cohort rows: every level of
+    taxonomy_blocked_groups, only the Categories it names (appeared or vanished) in the groups of
     taxonomy_blocked_category_groups, and the all-ticket rows when all_tickets_held_back gives a reason. A Category
     whose fleet series starts or stops within the history (broken_series) is held back too."""
     P, grid, mp = ctx.params, ctx.grid, ctx.mp
@@ -410,7 +446,7 @@ def contrasts(ctx, latest_pos, months=None, taxonomy=None):
                    set(pop.loc[pop.install_date >= grid.period_start[w[0]], 'install_cohort'].astype(str)))
                for s, (w, _) in sets.items()}
 
-    # the taxonomy gate: the comparison's groups, and Categories whose series starts or stops within the history
+    # the taxonomy gate: what the comparison names, and Categories whose series starts or stops within the history
     broken = broken_series(mp, hist_lab, win_lab, [k for k in keys if level_of[k] == 'category'], P.MIN_EXPECTED)
     held = taxonomy_reasons(c, taxonomy, broken)
 
@@ -430,6 +466,8 @@ def contrasts(ctx, latest_pos, months=None, taxonomy=None):
                                          'tickets)' if _finite(e) else 'too new: still filling up'))  # 9.98 -> 9.9
     block(c.expected_crude.fillna(0) < P.MIN_EXPECTED, f'fewer than {P.MIN_EXPECTED:g} tickets expected')
     block(c.accounts_with_tickets < 2, 'tickets from fewer than 2 accounts')
+    own = own_unmapped(c, mp, win_all, labels['all'], P.MAX_UNMAPPED_SHARE)
+    block(own != '', own)
     block(~np.isfinite(c.z_crude), 'not estimable')
     c['eligible'] = reason == ''
     for col in ('newer', 'older', 'same_age'):
@@ -503,6 +541,22 @@ def contrasts(ctx, latest_pos, months=None, taxonomy=None):
             'history_months': span, 'same_age_check_interior': long_history,
             'taxonomy_broken_series': [k.split('|', 1)[1].replace('|', ' / ') for k in broken]}
     return c, info
+
+
+def own_unmapped(c, mp, win, label, max_share):
+    """The all-ticket rule's second part: a cohort's all-ticket row is held back when the cohort's own unmapped
+    tickets exceed max_share of its unplanned tickets over the window `win` (compare.unmapped_reason), as a
+    time-trend cell is, besides every cohort's when the fleet's cell is held back (taxonomy_reasons). Returns the
+    reason per row of `c`, '' where none applies."""
+    out = pd.Series('', index=c.index, dtype=object)
+    if not {UNMAPPED_COL, UNKNOWN_CODE_COL} <= set(mp.columns):
+        return out
+    sub = mp[mp.period_pos.isin(win)]
+    um = sub.groupby(sub.install_cohort.astype(str))[[UNMAPPED_COL, UNKNOWN_CODE_COL]].sum()
+    for i, r in c[c.issue_level == 'all'].iterrows():
+        u, k = um.loc[r.install_cohort] if r.install_cohort in um.index else (0, 0)
+        out[i] = CMP.unmapped_reason([(f'in {label}', u, k, r.tickets)], max_share)
+    return out
 
 
 def add_persisting(c, prev):
